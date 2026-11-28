@@ -32,7 +32,7 @@ _MISSING_CATEGORY = {"", "-", "nan", "none", "null"}
 class UNSWNB15Adapter(DatasetAdapter):
     dataset_id = "unsw_nb15"
     required_columns = ("src_ip", "dst_ip", "timestamp", "label")
-    categorical_features = ("proto", "state", "service", "ct_ftp_cmd")
+    categorical_features = ("proto", "state", "service")
 
     _ALIASES = {
         "srcip": "src_ip",
