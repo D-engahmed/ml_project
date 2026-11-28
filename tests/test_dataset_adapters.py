@@ -15,7 +15,7 @@ from nids_core.datasets import (
     supported_datasets,
 )
 from nids_core.features import Preprocessor
-from nids_core.schema import feature_columns
+from nids_core.schema import add_label_columns, feature_columns
 
 
 def test_cic_adapter_normalizes_existing_cic_headers(raw_flows):
@@ -210,3 +210,14 @@ def test_unsw_positive_binary_label_conflicts_with_normal_category():
 
     assert out.loc[1, "label"] == "ATTACK_UNSPECIFIED"
     assert bool(out.loc[1, "label_conflict"])
+
+
+
+def test_unsw_unknown_attack_category_remains_attack_for_binary_detection():
+    raw = _unsw_frame().iloc[[4]].copy()
+    normalized = UNSWNB15Adapter().normalize(raw)
+    labelled = add_label_columns(normalized, load_dataset_config("unsw_nb15"))
+
+    assert labelled.iloc[0]["family"] == "UNMAPPED"
+    assert bool(labelled.iloc[0]["is_attack"])
+    assert labelled.iloc[0]["source_binary_label"] == 1
