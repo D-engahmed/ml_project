@@ -36,6 +36,7 @@ labels:
     Reconnaissance: [reconnaissance]
     Shellcode: [shellcode]
     Worms: [worm]
+    OtherAttack: [attack_unspecified]
 
 features:
   categorical: [proto, state, service]
