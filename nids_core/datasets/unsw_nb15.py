@@ -80,6 +80,7 @@ class UNSWNB15Adapter(DatasetAdapter):
         normalized_label.loc[known_attack] = canonical_attack.loc[known_attack]
 
         out["source_binary_label"] = binary.astype("int8")
+        out["attack_category_unmapped"] = (binary.eq(1) & (category_missing | canonical_attack.isna())).astype(bool)
         out["raw_label"] = category.fillna("").astype("string")
         out.loc[is_benign, "raw_label"] = "BENIGN"
         out["label"] = normalized_label
