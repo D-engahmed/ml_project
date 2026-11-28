@@ -1,9 +1,9 @@
 """Column normalisation, label parsing and family mapping.
 
 The corrected CIC-IDS2017 CSVs use 'Src IP' / 'Dst IP' / 'Flow ID' / 'Timestamp' /
-'Label' / 'Attempted Category' (taken from the authors' labelling notebook). The
-original CSVs use ' Source IP' / ' Destination IP' with leading spaces. Both map to
-the same snake_case names here.
+'Label' / 'Attempted Category'. The original CSVs use ' Source IP' /
+' Destination IP' with leading spaces. Dataset-specific adapters map source
+headers into this canonical metadata vocabulary before model preprocessing.
 """
 from __future__ import annotations
 
@@ -14,7 +14,11 @@ import numpy as np
 import pandas as pd
 import yaml
 
-META = {"flow_id", "src_ip", "dst_ip", "timestamp", "label", "attempted_category"}
+META = {
+    "flow_id", "src_ip", "dst_ip", "src_port", "timestamp", "end_timestamp",
+    "label", "raw_label", "dataset_id", "attack_category", "attempted_category",
+    "label_conflict",
+}
 
 ALIASES = {
     "flow id": "flow_id",
@@ -110,11 +114,23 @@ def add_label_columns(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
 
 
 def feature_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
-    """Numeric columns that are not metadata, labels or excluded identifiers."""
+    """Numeric model inputs, excluding identifiers, labels and derived metadata."""
     skip = set(META) | set(cfg["columns"].get("exclude_features", []))
     skip |= {"base_label", "attempted", "family", "is_attack", "episode", "is_duplicate"}
-    return [c for c in df.columns
-            if c not in skip and pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+    return [
+        c for c in df.columns
+        if c not in skip and pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+    ]
+
+
+def categorical_feature_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
+    """Categorical model inputs explicitly declared by the dataset profile."""
+    configured = cfg.get("features", {}).get("categorical", [])
+    excluded = set(META) | set(cfg["columns"].get("exclude_features", []))
+    return [
+        c for c in configured
+        if c in df.columns and c not in excluded and not pd.api.types.is_numeric_dtype(df[c])
+    ]
 
 
 def coerce_numeric(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[str]]:
