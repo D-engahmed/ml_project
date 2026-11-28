@@ -236,3 +236,22 @@ See [TODO.md](TODO.md) for phase-by-phase deliverables and acceptance criteria.
 ## Disclaimer
 
 SentinelX is an educational research prototype. It is not a certified security product, does not provide guaranteed zero-day detection, and must not be used as the sole control for production security decisions.
+
+
+## Dataset adapters: CIC-IDS2017 and UNSW-NB15
+
+SentinelX now has source-specific dataset adapters and dataset profiles. Select the dataset explicitly when auditing or building Parquet:
+
+~~~powershell
+# CIC-IDS2017
+python -m nids_core.audit "data/raw/CIC-IDS2017/*.csv" --dataset cic_ids2017 --out reports/cic_ids2017
+python -m nids_core.data build "data/raw/CIC-IDS2017/*.csv" --dataset cic_ids2017 --out data/processed/cic_ids2017
+
+# UNSW-NB15 (original full raw export format with srcip/dstip/stime metadata)
+python -m nids_core.audit "data/raw/UNSW-NB15/*.csv" --dataset unsw_nb15 --out reports/unsw_nb15
+python -m nids_core.data build "data/raw/UNSW-NB15/*.csv" --dataset unsw_nb15 --out data/processed/unsw_nb15
+~~~
+
+UNSW's binary label is authoritative for Benign/Attack. Missing or unknown positive attack_cat values are retained as OtherAttack and flagged in the audit. Nominal proto, state, and service fields are train-fitted with OneHotEncoder(handle_unknown="ignore").
+
+**Current limitations:** the data builder still concatenates full cleaned CSVs in memory; chunked Parquet ingestion is not implemented. The published UNSW pre-split files without source IP/timestamp metadata are not accepted by the current adapter. A semantic common-feature mapping, cross-dataset evaluation, SVM/XGBoost, final model export, and master ML notebook remain future milestones. See docs/DATASET_ADAPTER_CONTRACT.md.
