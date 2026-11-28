@@ -29,7 +29,7 @@ jobs:
       - name: Install project and development dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,ml]"
+          python -m pip install -e ".[dev,ml,notebook]"
       - name: Lint
         run: ruff check .
       - name: Test
