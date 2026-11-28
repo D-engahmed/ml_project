@@ -119,7 +119,7 @@ python -m pip install -e ".[dev,ml,notebook]"
 If PowerShell blocks activation, use the interpreter directly:
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,ml]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,ml,notebook]"
 ~~~
 
 For notebook work, select this environment as the VS Code Jupyter kernel.
