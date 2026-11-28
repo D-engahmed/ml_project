@@ -36,7 +36,7 @@ def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
     if missing:
         raise ValueError(f"required columns missing: {missing}")
     df, _ = coerce_numeric(df, cfg)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True if getattr(df["timestamp"].dt, "tz", None) else False)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
     df = df.loc[df["timestamp"].notna()].reset_index(drop=True)
     df = add_label_columns(df, cfg)
     if (df["family"] == UNMAPPED).any():
