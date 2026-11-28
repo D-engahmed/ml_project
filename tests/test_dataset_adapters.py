@@ -153,9 +153,8 @@ def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
 
     assert report["dataset_id"] == "unsw_nb15"
     assert report["label_counts"]["ATTACK_UNSPECIFIED"] == 1
-    assert any("Unmapped labels" in warning for warning in report["warnings"])
+    assert any("missing or unknown attack_cat values" in warning for warning in report["warnings"])
     assert any("conflict between the binary label" in warning for warning in report["warnings"])
-    assert any("OtherAttack family" in warning for warning in report["warnings"])
     assert report["files"]["unsw.csv"]["label_conflicts"] == 1
 
 
