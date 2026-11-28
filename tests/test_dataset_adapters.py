@@ -140,6 +140,7 @@ def test_unsw_adapter_integrates_with_clean_frame_and_parquet(tmp_path):
 
 def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
     raw = _unsw_frame()
+    raw.loc[0, "attack_cat"] = "Generic"  # binary benign label conflicts with category
     source = tmp_path / "unsw.csv"
     raw.to_csv(source, index=False)
 
@@ -149,3 +150,25 @@ def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
     assert report["dataset_id"] == "unsw_nb15"
     assert report["label_counts"]["ATTACK_UNSPECIFIED"] == 1
     assert any("Unmapped labels" in warning for warning in report["warnings"])
+    assert any("binary benign labels" in warning for warning in report["warnings"])
+    assert report["files"]["unsw.csv"]["label_conflicts"] == 1
+
+
+
+def test_unsw_categorical_values_participate_in_duplicate_detection():
+    from nids_core.data import clean_frame
+
+    raw = _unsw_frame().iloc[:2].copy()
+    raw.loc[1, ["dur", "sbytes", "dbytes", "spkts", "dpkts"]] = raw.loc[
+        0, ["dur", "sbytes", "dbytes", "spkts", "dpkts"]
+    ].values
+    raw.loc[0, "attack_cat"] = "Generic"
+    raw.loc[1, "attack_cat"] = "Generic"
+    raw.loc[0, "label"] = 1
+    raw.loc[1, "label"] = 1
+    raw.loc[0, "proto"] = "tcp"
+    raw.loc[1, "proto"] = "udp"
+
+    cleaned = clean_frame(raw, load_dataset_config("unsw_nb15"), adapter=UNSWNB15Adapter())
+
+    assert not cleaned["is_duplicate"].any()
