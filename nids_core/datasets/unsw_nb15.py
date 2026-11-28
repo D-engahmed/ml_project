@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ..schema import normalize_columns
 from .base import DatasetAdapter, DatasetSchemaError
+from ..schema import normalize_columns
 
 
 _CATEGORY_NAMES = {
@@ -79,10 +79,16 @@ class UNSWNB15Adapter(DatasetAdapter):
         known_attack = binary.eq(1) & ~category_missing & canonical_attack.notna()
         normalized_label.loc[known_attack] = canonical_attack.loc[known_attack]
 
+        out["source_binary_label"] = binary.astype("int8")
         out["raw_label"] = category.fillna("").astype("string")
         out.loc[is_benign, "raw_label"] = "BENIGN"
         out["label"] = normalized_label
-        out["label_conflict"] = (is_benign & ~category_missing & category_key.ne("normal")).astype(bool)
+        category_declares_attack = ~category_missing & category_key.ne("normal")
+        category_declares_benign = category_key.eq("normal")
+        out["label_conflict"] = (
+            (is_benign & category_declares_attack)
+            | (binary.eq(1) & category_declares_benign)
+        ).astype(bool)
 
         if "timestamp" not in out.columns:
             raise DatasetSchemaError("UNSW-NB15: missing stime field required for temporal evaluation.")
