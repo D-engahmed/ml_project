@@ -38,7 +38,7 @@ From the repository root in PowerShell:
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e ".[dev,ml]"
+python -m pip install -e ".[dev,ml,notebook]"
 python -m ipykernel install --user --name sentinelx --display-name "Python (SentinelX)"
 ~~~
 
