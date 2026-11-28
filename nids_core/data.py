@@ -43,8 +43,10 @@ def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
         bad = sorted(df.loc[df["family"] == UNMAPPED, "base_label"].unique())
         raise ValueError(f"unmapped labels, add them to labels.families: {bad}")
     feats = feature_columns(df, cfg)
+    categorical = categorical_feature_columns(df, cfg)
     df[feats] = df[feats].astype("float32").replace([np.inf, -np.inf], np.nan)
-    key = pd.util.hash_pandas_object(df[feats + ["family"]], index=False)
+    duplicate_features = feats + categorical
+    key = pd.util.hash_pandas_object(df[duplicate_features + ["family"]], index=False)
     df["is_duplicate"] = key.duplicated().to_numpy()
     return df
 
@@ -63,8 +65,8 @@ def read_csvs(paths: list[str], cfg: dict, nrows: int | None = None, adapter=Non
         raise ValueError("No CSV files were supplied.")
     df = pd.concat(frames, ignore_index=True)
     # Duplicates must be judged across files, so recompute on the full frame.
-    feats = feature_columns(df, cfg)
-    df["is_duplicate"] = pd.util.hash_pandas_object(df[feats + ["family"]], index=False).duplicated().to_numpy()
+    duplicate_features = feature_columns(df, cfg) + categorical_feature_columns(df, cfg)
+    df["is_duplicate"] = pd.util.hash_pandas_object(df[duplicate_features + ["family"]], index=False).duplicated().to_numpy()
     return df.sort_values("timestamp", kind="stable").reset_index(drop=True)
 
 
