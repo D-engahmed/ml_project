@@ -33,7 +33,9 @@ def _merge_profile(base: dict, profile: dict) -> dict:
     """Merge a dataset profile over defaults; lists and label-family maps replace."""
     out = dict(base)
     for key, value in profile.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
+        if key == "families":
+            out[key] = value
+        elif isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = _merge_profile(out[key], value)
         else:
             out[key] = value
