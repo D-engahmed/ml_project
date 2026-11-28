@@ -46,7 +46,7 @@ class Preprocessor:
         self.feats, self.mode = list(feats), mode
 
     def _prep(self, df: pd.DataFrame) -> np.ndarray:
-        x = df[self.feats].to_numpy(dtype="float64", na_value=np.nan)
+        x = np.array(df[self.feats].to_numpy(dtype="float64", na_value=np.nan), dtype="float64", copy=True)
         x[~np.isfinite(x)] = np.nan
         return x
 

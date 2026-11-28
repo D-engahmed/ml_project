@@ -52,3 +52,12 @@ def flows(raw_flows, cfg):
     df = add_label_columns(normalize_columns(raw_flows), cfg)
     df["episode"] = assign_episodes(df["family"], df["timestamp"], gap_minutes=30, benign_block_minutes=60)
     return df
+
+
+@pytest.fixture(scope="session")
+def processed(cfg):
+    """Cleaned, episode-tagged synthetic dataset (small, so model tests stay fast)."""
+    from nids_core.data import add_episodes, clean_frame
+    from nids_core.synthetic import make_synthetic_flows
+
+    return add_episodes(clean_frame(make_synthetic_flows(seed=3, benign_per_day=500), cfg), cfg)
