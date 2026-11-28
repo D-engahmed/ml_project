@@ -14,8 +14,8 @@ import yaml
 
 META = {
     "flow_id", "src_ip", "dst_ip", "src_port", "timestamp", "end_timestamp",
-    "label", "raw_label", "dataset_id", "attack_category", "attempted_category",
-    "label_conflict",
+    "label", "raw_label", "source_binary_label", "dataset_id", "attack_category",
+    "attempted_category", "label_conflict",
 }
 
 ALIASES = {
