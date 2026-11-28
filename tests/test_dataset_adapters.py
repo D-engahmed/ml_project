@@ -1,12 +1,17 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from nids_core.audit import audit_files
+from nids_core.data import build_dataset, clean_frame, load_dataset
 from nids_core.datasets import (
     CICIDS2017Adapter,
     DatasetSchemaError,
     UNSWNB15Adapter,
     get_dataset_adapter,
+    load_dataset_config,
     supported_datasets,
 )
 
@@ -55,7 +60,7 @@ def test_unsw_adapter_maps_metadata_and_unix_timestamps():
 
 def test_unsw_binary_label_is_authoritative_for_benign_records():
     raw = _unsw_frame()
-    raw.loc[0, "attack_cat"] = "Generic"  # inconsistent category on a binary-benign row
+    raw.loc[0, "attack_cat"] = "Generic"
 
     out = UNSWNB15Adapter().normalize(raw)
 
@@ -95,3 +100,52 @@ def test_adapter_factory_rejects_unknown_dataset():
     assert isinstance(get_dataset_adapter("cic_ids2017"), CICIDS2017Adapter)
     with pytest.raises(ValueError, match="Unknown dataset"):
         get_dataset_adapter("not-real")
+
+
+def test_dataset_profiles_do_not_mix_attack_taxonomies():
+    cic = load_dataset_config("cic_ids2017")
+    unsw = load_dataset_config("unsw_nb15")
+
+    assert "DDoS" in cic["labels"]["families"]
+    assert "Reconnaissance" in unsw["labels"]["families"]
+    assert "DDoS" not in unsw["labels"]["families"]
+    assert unsw["features"]["categorical"] == ["proto", "state", "service", "ct_ftp_cmd"]
+
+
+def test_unsw_adapter_integrates_with_clean_frame_and_parquet(tmp_path):
+    raw = _unsw_frame().iloc[:4].copy()  # omit the deliberately unmapped category
+    cfg = load_dataset_config("unsw_nb15")
+    adapter = UNSWNB15Adapter()
+
+    cleaned = clean_frame(raw, cfg, adapter=adapter)
+    assert set(cleaned["family"]) == {"BENIGN", "Generic", "DoS"}
+    assert {"proto", "state", "service"} <= set(cleaned.columns)
+    assert cleaned["timestamp"].dt.tz is not None
+
+    source = tmp_path / "unsw_sample.csv"
+    raw.to_csv(source, index=False)
+    built = build_dataset(
+        [str(source)],
+        tmp_path / "processed",
+        cfg,
+        adapter=adapter,
+    )
+    loaded = load_dataset(tmp_path / "processed")
+    manifest = json.loads((tmp_path / "processed" / "manifest.json").read_text())
+
+    assert len(loaded) == len(built)
+    assert manifest["dataset_id"] == "unsw_nb15"
+    assert {"proto", "state", "service"} <= set(manifest["categorical_features"])
+
+
+def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
+    raw = _unsw_frame()
+    source = tmp_path / "unsw.csv"
+    raw.to_csv(source, index=False)
+
+    cfg = load_dataset_config("unsw_nb15")
+    report = audit_files([str(source)], cfg, adapter=UNSWNB15Adapter())
+
+    assert report["dataset_id"] == "unsw_nb15"
+    assert report["label_counts"]["ATTACK_UNSPECIFIED"] == 1
+    assert any("Unmapped labels" in warning for warning in report["warnings"])
