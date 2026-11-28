@@ -112,6 +112,7 @@ def test_dataset_profiles_do_not_mix_attack_taxonomies():
     assert "DDoS" in cic["labels"]["families"]
     assert "Reconnaissance" in unsw["labels"]["families"]
     assert "DDoS" not in unsw["labels"]["families"]
+    assert "OtherAttack" in unsw["labels"]["families"]
     assert unsw["features"]["categorical"] == ["proto", "state", "service"]
 
 
@@ -153,7 +154,8 @@ def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
     assert report["dataset_id"] == "unsw_nb15"
     assert report["label_counts"]["ATTACK_UNSPECIFIED"] == 1
     assert any("Unmapped labels" in warning for warning in report["warnings"])
-    assert any("binary benign labels" in warning for warning in report["warnings"])
+    assert any("conflict between the binary label" in warning for warning in report["warnings"])
+    assert any("OtherAttack family" in warning for warning in report["warnings"])
     assert report["files"]["unsw.csv"]["label_conflicts"] == 1
 
 
@@ -218,6 +220,6 @@ def test_unsw_unknown_attack_category_remains_attack_for_binary_detection():
     normalized = UNSWNB15Adapter().normalize(raw)
     labelled = add_label_columns(normalized, load_dataset_config("unsw_nb15"))
 
-    assert labelled.iloc[0]["family"] == "UNMAPPED"
+    assert labelled.iloc[0]["family"] == "OtherAttack"
     assert bool(labelled.iloc[0]["is_attack"])
     assert labelled.iloc[0]["source_binary_label"] == 1
