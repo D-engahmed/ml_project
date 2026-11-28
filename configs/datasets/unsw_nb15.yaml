@@ -38,7 +38,7 @@ labels:
     Worms: [worm]
 
 features:
-  categorical: [proto, state, service, ct_ftp_cmd]
+  categorical: [proto, state, service]
 
 splits:
   attack_episode_gap_minutes: 30
