@@ -113,8 +113,7 @@ Python 3.10+ is supported. From the repository root:
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-python -m pip install -e ".[ml]"
+python -m pip install -e ".[dev,ml,notebook]"
 ~~~
 
 If PowerShell blocks activation, use the interpreter directly:
