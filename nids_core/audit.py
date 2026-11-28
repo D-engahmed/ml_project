@@ -21,6 +21,7 @@ from .schema import (
     coerce_numeric,
     feature_columns,
     load_config,
+    numeric_feature_columns,
     normalize_columns,
 )
 
@@ -59,16 +60,18 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
             info["time_min"], info["time_max"] = str(timestamp.min()), str(timestamp.max())
 
     feats = feature_columns(df, cfg)
+    numeric = numeric_feature_columns(df, cfg)
     categorical = categorical_feature_columns(df, cfg)
-    x = df[feats]
-    duplicate_features = feats + categorical
-    info["n_numeric_features"] = len(feats)
+    info["n_features"] = len(feats)
+    info["n_numeric_features"] = len(numeric)
+    info["n_categorical_features"] = len(categorical)
     info["categorical_features"] = categorical
     info["categorical_missing"] = {column: int(df[column].isna().sum()) for column in categorical}
-    info["inf_values"] = int(np.isinf(x.to_numpy(dtype="float64", na_value=np.nan)).sum())
-    info["rows_with_nan"] = int(x.isna().any(axis=1).sum())
-    info["duplicate_share"] = float(pd.util.hash_pandas_object(df[duplicate_features], index=False).duplicated().mean())
-    constant = {column for column in feats if x[column].nunique(dropna=True) <= 1}
+    numeric_frame = df[numeric]
+    info["inf_values"] = int(np.isinf(numeric_frame.to_numpy(dtype="float64", na_value=np.nan)).sum())
+    info["rows_with_nan"] = int(df[feats].isna().any(axis=1).sum())
+    info["duplicate_share"] = float(pd.util.hash_pandas_object(df[feats], index=False).duplicated().mean())
+    constant = {column for column in feats if df[column].nunique(dropna=True) <= 1}
     state["const"] = constant if state["const"] is None else state["const"] & constant
     return info
 
