@@ -104,7 +104,15 @@ def add_label_columns(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     elif policy != "keep":
         raise ValueError(f"unknown attempted_policy: {policy}")
 
-    out["is_attack"] = ~out["family"].isin([label_config["benign_label"], UNMAPPED])
+    # UNSW-NB15 has an independent binary target. Preserve its meaning even
+    # when attack_cat is missing or unknown and the multiclass family is UNMAPPED.
+    if "source_binary_label" in out.columns:
+        binary = pd.to_numeric(out["source_binary_label"], errors="coerce")
+        if binary.isna().any() or not binary.isin([0, 1]).all():
+            raise ValueError("source_binary_label must contain only 0/1 values.")
+        out["is_attack"] = binary.eq(1)
+    else:
+        out["is_attack"] = ~out["family"].isin([label_config["benign_label"], UNMAPPED])
     return out
 
 
