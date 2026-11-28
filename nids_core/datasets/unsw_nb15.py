@@ -10,9 +10,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from .base import DatasetAdapter, DatasetSchemaError
 from ..schema import normalize_columns
-
+from .base import DatasetAdapter, DatasetSchemaError
 
 _CATEGORY_NAMES = {
     "analysis": "Analysis",
