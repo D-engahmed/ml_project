@@ -23,6 +23,7 @@ ml = ["lightgbm>=4.1", "torch>=2.1", "shap>=0.44"]
 serve = ["fastapi>=0.110", "uvicorn>=0.27", "python-multipart>=0.0.9", "httpx>=0.26"]
 app = ["streamlit>=1.32", "requests>=2.31", "matplotlib>=3.8", "reportlab>=4.0"]
 dev = ["pytest>=8", "ruff>=0.4", "nbformat>=5.9", "nbclient>=0.9", "ipykernel>=6.29"]
+notebook = ["matplotlib>=3.8", "seaborn>=0.13", "psutil>=5.9"]
 
 [tool.setuptools.packages.find]
 include = ["nids_core*", "grc*", "api*"]
