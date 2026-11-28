@@ -6,6 +6,8 @@ import pytest
 
 from nids_core.audit import audit_files
 from nids_core.data import build_dataset, clean_frame, load_dataset
+from nids_core.features import Preprocessor
+from nids_core.schema import feature_columns
 from nids_core.datasets import (
     CICIDS2017Adapter,
     DatasetSchemaError,
@@ -171,3 +173,28 @@ def test_unsw_categorical_values_participate_in_duplicate_detection():
     cleaned = clean_frame(raw, load_dataset_config("unsw_nb15"), adapter=UNSWNB15Adapter())
 
     assert not cleaned["is_duplicate"].any()
+
+
+
+def test_unsw_categorical_features_are_fitted_and_unknown_values_are_ignored():
+    raw = _unsw_frame().iloc[:4].copy()
+    cfg = load_dataset_config("unsw_nb15")
+    cleaned = clean_frame(raw, cfg, adapter=UNSWNB15Adapter())
+    features = feature_columns(cleaned, cfg)
+
+    assert {"proto", "state", "service"} <= set(features)
+
+    train = cleaned.iloc[:3].copy()
+    evaluation = cleaned.iloc[3:].copy()
+    evaluation.loc[:, "proto"] = "unseen-protocol"
+    evaluation.loc[:, "state"] = "unseen-state"
+    evaluation.loc[:, "service"] = "unseen-service"
+
+    for mode in ("tree", "linear"):
+        preprocessor = Preprocessor(features, mode).fit(train)
+        transformed = preprocessor.transform(evaluation)
+
+        assert transformed.shape[1] == len(preprocessor.feature_names_out_)
+        assert transformed.shape[1] > len(features)
+        assert np.isfinite(transformed).all()
+        assert any(name.startswith("proto_") for name in preprocessor.feature_names_out_)
