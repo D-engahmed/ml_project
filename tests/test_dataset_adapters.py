@@ -6,8 +6,6 @@ import pytest
 
 from nids_core.audit import audit_files
 from nids_core.data import build_dataset, clean_frame, load_dataset
-from nids_core.features import Preprocessor
-from nids_core.schema import feature_columns
 from nids_core.datasets import (
     CICIDS2017Adapter,
     DatasetSchemaError,
@@ -16,6 +14,8 @@ from nids_core.datasets import (
     load_dataset_config,
     supported_datasets,
 )
+from nids_core.features import Preprocessor
+from nids_core.schema import feature_columns
 
 
 def test_cic_adapter_normalizes_existing_cic_headers(raw_flows):
@@ -55,6 +55,7 @@ def test_unsw_adapter_maps_metadata_and_unix_timestamps():
     assert {"src_ip", "dst_ip", "src_port", "dst_port", "timestamp", "end_timestamp", "flow_id"} <= set(out.columns)
     assert out["timestamp"].iloc[0] == pd.Timestamp("2015-01-22 11:50:14", tz="UTC")
     assert out["label"].tolist() == ["BENIGN", "Generic", "DoS", "BENIGN", "ATTACK_UNSPECIFIED"]
+    assert out["source_binary_label"].tolist() == [0, 1, 1, 0, 1]
     assert out["raw_label"].iloc[2] == "DoS"
     assert out["dataset_id"].eq("unsw_nb15").all()
     assert out["label_conflict"].sum() == 0
@@ -198,3 +199,14 @@ def test_unsw_categorical_features_are_fitted_and_unknown_values_are_ignored():
         assert transformed.shape[1] > len(features)
         assert np.isfinite(transformed).all()
         assert any(name.startswith("proto_") for name in preprocessor.feature_names_out_)
+
+
+
+def test_unsw_positive_binary_label_conflicts_with_normal_category():
+    raw = _unsw_frame()
+    raw.loc[1, "attack_cat"] = "Normal"
+
+    out = UNSWNB15Adapter().normalize(raw)
+
+    assert out.loc[1, "label"] == "ATTACK_UNSPECIFIED"
+    assert bool(out.loc[1, "label_conflict"])
