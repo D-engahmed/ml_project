@@ -1,0 +1,17 @@
+# data and generated artefacts
+data/
+reports/
+models/*.joblib
+models/*.pt
+*.parquet
+
+# python
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# secrets
+.env

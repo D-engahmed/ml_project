@@ -1,0 +1,49 @@
+# Central config. Every value here is a decision that the report must justify or ablate.
+
+seed: 42
+
+columns:
+  # Features that must never reach a model (identifiers and ephemeral values).
+  exclude_features: [src_port, flow_id]
+  # Needed for grouping and incidents. IPs are NEVER features.
+  required_meta: [src_ip, dst_ip, timestamp, label]
+
+labels:
+  benign_label: BENIGN
+  # "- Attempted" flows are failed attempts in the corrected release (see README).
+  #   drop   = remove them (default, cleanest)
+  #   benign = treat as benign
+  #   keep   = treat as attack
+  attempted_policy: drop
+  # Ordered prefix rules, lowercase. First match wins. Unmatched labels become UNMAPPED.
+  families:
+    BENIGN: [benign]
+    DDoS: [ddos]
+    DoS: [dos]
+    PortScan: [portscan, port scan]
+    BruteForce: [ftp-patator, ssh-patator, ftp-brute, ssh-brute]
+    WebAttack: [web attack]
+    Botnet: [botnet, bot]
+    Infiltration: [infiltration]
+    Heartbleed: [heartbleed]
+
+splits:
+  n_splits: 5
+  attack_episode_gap_minutes: 30
+  benign_block_minutes: 60
+  benign_test_frac: 0.2
+  # Families with too few episodes are excluded from leave-one-family-out.
+  min_episodes_for_holdout: 2
+
+incidents:
+  window: 5min
+  key: src_ip
+  flag_threshold: 0.5
+  noisy_or_floor: 0.05
+  # A window counts as an attack window when both hold.
+  min_attack_flows: 3
+  min_attack_frac: 0.2
+
+budget:
+  alerts_per_hour: [1, 5, 20]
+  bootstrap_samples: 1000

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nids-triage"
+version = "0.1.0"
+description = "Alert-budgeted incident triage for flow-based network intrusion detection"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scikit-learn>=1.3",
+    "scipy>=1.11",
+    "pyyaml>=6",
+    "pyarrow>=14",
+    "joblib>=1.3",
+]
+
+[project.optional-dependencies]
+ml = ["lightgbm>=4.1", "torch>=2.1", "shap>=0.44"]
+serve = ["fastapi>=0.110", "uvicorn>=0.27", "python-multipart>=0.0.9", "httpx>=0.26"]
+app = ["streamlit>=1.32", "requests>=2.31", "matplotlib>=3.8", "reportlab>=4.0"]
+dev = ["pytest>=8", "ruff>=0.4", "nbformat>=5.9", "nbclient>=0.9", "ipykernel>=6.29"]
+
+[tool.setuptools.packages.find]
+include = ["nids_core*", "grc*", "api*"]
+
+[tool.setuptools.package-data]
+grc = ["*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning", "ignore::UserWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B905", "UP007", "UP045"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]

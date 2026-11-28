@@ -1,0 +1,17 @@
+# Core (needed for the skeleton and its tests)
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.3
+pyyaml>=6
+pyarrow>=14
+pytest>=8
+
+# Added in later phases. Pin exact versions after the first clean run (pip freeze).
+# lightgbm
+# torch              # CPU build is enough
+# shap
+# fastapi
+# uvicorn
+# streamlit
+# requests
+# reportlab
