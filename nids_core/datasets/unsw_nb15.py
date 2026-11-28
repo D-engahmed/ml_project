@@ -8,7 +8,6 @@ features merely because their names or meanings look similar.
 """
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
 from ..schema import normalize_columns
@@ -80,10 +79,8 @@ class UNSWNB15Adapter(DatasetAdapter):
         known_attack = binary.eq(1) & ~category_missing & canonical_attack.notna()
         normalized_label.loc[known_attack] = canonical_attack.loc[known_attack]
 
-        out["raw_label"] = (
-            category.fillna("").where(~is_benign, "BENIGN")
-            .astype("string")
-        )
+        out["raw_label"] = category.fillna("").astype("string")
+        out.loc[is_benign, "raw_label"] = "BENIGN"
         out["label"] = normalized_label
         out["label_conflict"] = (is_benign & ~category_missing & category_key.ne("normal")).astype(bool)
 
