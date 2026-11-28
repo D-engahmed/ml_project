@@ -1,0 +1,27 @@
+# Dataset profile for CIC-IDS2017.
+dataset:
+  id: cic_ids2017
+  adapter: cic_ids2017
+  description: CICFlowMeter-derived network flow records.
+  timestamp_format: native
+
+columns:
+  required_meta: [src_ip, dst_ip, timestamp, label]
+  exclude_features: [src_port, flow_id, src_ip, dst_ip, timestamp, label, raw_label, dataset_id]
+
+labels:
+  benign_label: BENIGN
+  attempted_policy: drop
+  families:
+    BENIGN: [benign]
+    DDoS: [ddos]
+    DoS: [dos]
+    PortScan: [portscan, port scan]
+    BruteForce: [ftp-patator, ssh-patator, ftp-brute, ssh-brute]
+    WebAttack: [web attack]
+    Botnet: [botnet, bot]
+    Infiltration: [infiltration]
+    Heartbleed: [heartbleed]
+
+features:
+  categorical: []
