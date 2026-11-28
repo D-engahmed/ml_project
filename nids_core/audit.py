@@ -48,6 +48,8 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
     state["unmapped"].update(df.loc[df["family"] == UNMAPPED, "base_label"].unique().tolist())
     if "label_conflict" in df.columns:
         info["label_conflicts"] = int(df["label_conflict"].sum())
+    if "attack_category_unmapped" in df.columns:
+        info["unmapped_attack_categories"] = int(df["attack_category_unmapped"].sum())
 
     if "src_ip" in df.columns:
         for family, subset in df.groupby("family"):
@@ -123,6 +125,14 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
         warnings.append(
             f"{conflict_count} UNSW rows have a conflict between the binary label and attack category; "
             "the binary label was kept authoritative. Review these records."
+        )
+    unmapped_category_count = sum(
+        file.get("unmapped_attack_categories", 0) for file in files.values()
+    )
+    if unmapped_category_count:
+        warnings.append(
+            f"{unmapped_category_count} UNSW attack rows have missing or unknown attack_cat values; "
+            "they are retained in the OtherAttack family for binary/multiclass training."
         )
     duplicates = [file.get("duplicate_share", 0) for file in files.values()]
     if duplicates and max(duplicates) > 0.05:
