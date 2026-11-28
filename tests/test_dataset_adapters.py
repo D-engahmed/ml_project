@@ -109,7 +109,7 @@ def test_dataset_profiles_do_not_mix_attack_taxonomies():
     assert "DDoS" in cic["labels"]["families"]
     assert "Reconnaissance" in unsw["labels"]["families"]
     assert "DDoS" not in unsw["labels"]["families"]
-    assert unsw["features"]["categorical"] == ["proto", "state", "service", "ct_ftp_cmd"]
+    assert unsw["features"]["categorical"] == ["proto", "state", "service"]
 
 
 def test_unsw_adapter_integrates_with_clean_frame_and_parquet(tmp_path):
