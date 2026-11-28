@@ -21,8 +21,8 @@ from .schema import (
     coerce_numeric,
     feature_columns,
     load_config,
-    numeric_feature_columns,
     normalize_columns,
+    numeric_feature_columns,
 )
 
 
@@ -121,8 +121,8 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     conflict_count = sum(file.get("label_conflicts", 0) for file in files.values())
     if conflict_count:
         warnings.append(
-            f"{conflict_count} UNSW rows have binary benign labels but non-benign attack categories; "
-            "binary label was kept authoritative. Review these records."
+            f"{conflict_count} UNSW rows have a conflict between the binary label and attack category; "
+            "the binary label was kept authoritative. Review these records."
         )
     duplicates = [file.get("duplicate_share", 0) for file in files.values()]
     if duplicates and max(duplicates) > 0.05:
