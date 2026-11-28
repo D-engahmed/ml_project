@@ -18,9 +18,9 @@ from .schema import (
     categorical_feature_columns,
     coerce_numeric,
     feature_columns,
-    numeric_feature_columns,
     load_config,
     normalize_columns,
+    numeric_feature_columns,
 )
 from .splits import assign_episodes
 
@@ -28,9 +28,8 @@ from .splits import assign_episodes
 def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
     """Normalize one source frame, apply labels, and prepare numeric features.
 
-    Categorical features are preserved in the canonical frame and recorded in
-    the manifest. The current model preprocessor is numeric-only; categorical
-    encoding is a separate, explicit follow-up refactor.
+    Categorical features are preserved in the canonical frame and encoded by
+    the train-fitted OneHotEncoder inside Preprocessor.
     """
     df = adapter.normalize(raw) if adapter is not None else normalize_columns(raw)
     missing = [c for c in cfg["columns"]["required_meta"] if c not in df.columns]
@@ -136,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     print(df["family"].value_counts().to_string())
     cats = categorical_feature_columns(df, cfg)
     if cats:
-        print(f"Preserved categorical fields (not yet model-encoded): {', '.join(cats)}")
+        print(f"Categorical model inputs (train-fitted one-hot encoding): {', '.join(cats)}")
     return 0
 
 
