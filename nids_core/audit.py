@@ -61,12 +61,13 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
     feats = feature_columns(df, cfg)
     categorical = categorical_feature_columns(df, cfg)
     x = df[feats]
+    duplicate_features = feats + categorical
     info["n_numeric_features"] = len(feats)
     info["categorical_features"] = categorical
     info["categorical_missing"] = {column: int(df[column].isna().sum()) for column in categorical}
     info["inf_values"] = int(np.isinf(x.to_numpy(dtype="float64", na_value=np.nan)).sum())
     info["rows_with_nan"] = int(x.isna().any(axis=1).sum())
-    info["duplicate_share"] = float(pd.util.hash_pandas_object(x, index=False).duplicated().mean())
+    info["duplicate_share"] = float(pd.util.hash_pandas_object(df[duplicate_features], index=False).duplicated().mean())
     constant = {column for column in feats if x[column].nunique(dropna=True) <= 1}
     state["const"] = constant if state["const"] is None else state["const"] & constant
     return info
