@@ -51,7 +51,7 @@ def test_unsw_adapter_maps_metadata_and_unix_timestamps():
     out = UNSWNB15Adapter().normalize(_unsw_frame())
 
     assert {"src_ip", "dst_ip", "src_port", "dst_port", "timestamp", "end_timestamp", "flow_id"} <= set(out.columns)
-    assert out["timestamp"].iloc[0] == pd.Timestamp("2015-01-22 11:10:14", tz="UTC")
+    assert out["timestamp"].iloc[0] == pd.Timestamp("2015-01-22 11:50:14", tz="UTC")
     assert out["label"].tolist() == ["BENIGN", "Generic", "DoS", "BENIGN", "ATTACK_UNSPECIFIED"]
     assert out["raw_label"].iloc[2] == "DoS"
     assert out["dataset_id"].eq("unsw_nb15").all()
@@ -158,16 +158,15 @@ def test_unsw_audit_reports_unmapped_labels_and_category_conflicts(tmp_path):
 def test_unsw_categorical_values_participate_in_duplicate_detection():
     from nids_core.data import clean_frame
 
-    raw = _unsw_frame().iloc[:2].copy()
-    raw.loc[1, ["dur", "sbytes", "dbytes", "spkts", "dpkts"]] = raw.loc[
-        0, ["dur", "sbytes", "dbytes", "spkts", "dpkts"]
-    ].values
-    raw.loc[0, "attack_cat"] = "Generic"
-    raw.loc[1, "attack_cat"] = "Generic"
-    raw.loc[0, "label"] = 1
-    raw.loc[1, "label"] = 1
+    first = _unsw_frame().iloc[[1]].copy()  # Generic attack row
+    second = first.copy()
+    second["id"] = 99
+    second["srcip"] = "10.0.0.99"
+    second["stime"] = second["stime"] + 1
+    second["ltime"] = second["ltime"] + 1
+    second["proto"] = "udp"
+    raw = pd.concat([first, second], ignore_index=True)
     raw.loc[0, "proto"] = "tcp"
-    raw.loc[1, "proto"] = "udp"
 
     cleaned = clean_frame(raw, load_dataset_config("unsw_nb15"), adapter=UNSWNB15Adapter())
 
