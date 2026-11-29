@@ -217,27 +217,37 @@ def _class_moments(values: np.ndarray, groups: np.ndarray) -> pd.DataFrame:
     return out[out["n"] > 0]
 
 
+REL_STD_CONSTANT = 1e-12   # relative standard deviation below which a feature counts as constant
+
+
 def separation_stats(m: pd.DataFrame) -> tuple[float, float]:
     """(eta2_natural, eta2_balanced) from per-class moments n_k, mean_k, var_k (population variance).
 
     Natural, class weights w_k = n_k / N (the observed distribution):
         eta2_natural = sum_k n_k (m_k - m)^2 / sum_k [ n_k (m_k - m)^2 + n_k v_k ],   m = sum_k w_k m_k.
-    Balanced, EQUAL class weights w_k = 1 / K over all K classes present (benign counts as one class):
+    Balanced, EQUAL class weights w_k = 1 / K over all K classes with finite values (benign counts as one class):
         B = (1/K) sum_k (m_k - mbar)^2,  W = (1/K) sum_k v_k,  mbar = (1/K) sum_k m_k,
         eta2_balanced = B / (B + W).
     This is the variance decomposition (law of total variance) of the mixture in which every class is equally
-    likely, so B, W >= 0 gives 0 <= eta2_balanced <= 1. A constant feature has B = W = 0 and is reported as 0.
-    A class with one value contributes v_k = 0: it still counts as a class (see the low_n flags).
+    likely, so B, W >= 0 gives 0 <= eta2_balanced <= 1.
+
+    Numerical policy (scale-relative, so multiplying a feature by any constant changes nothing): the feature is
+    treated as constant, and both statistics are 0, when the total variance of the weighting in use is below
+    REL_STD_CONSTANT**2 times that weighting's second moment (its own float-noise floor). A class with one value
+    contributes v_k = 0 but still counts as a class (see the low_n flags).
     """
     if len(m) == 0:
         return 0.0, 0.0
     n, mu, var = m["n"].to_numpy(float), m["mean"].to_numpy(float), m["var"].to_numpy(float)
+    floor = REL_STD_CONSTANT ** 2
     grand = (n * mu).sum() / n.sum()
     ssb, ssw = (n * (mu - grand) ** 2).sum(), (n * var).sum()
-    nat = 0.0 if (ssb + ssw) <= 1e-12 * n.sum() else float(np.clip(ssb / (ssb + ssw), 0.0, 1.0))
+    second_nat = (n * (mu ** 2 + var)).sum()
+    nat = 0.0 if (ssb + ssw) <= floor * second_nat else float(np.clip(ssb / (ssb + ssw), 0.0, 1.0))
     b = ((mu - mu.mean()) ** 2).mean()
     w = var.mean()
-    bal = 0.0 if (b + w) <= 1e-12 else float(np.clip(b / (b + w), 0.0, 1.0))
+    second_bal = (mu ** 2 + var).mean()
+    bal = 0.0 if (b + w) <= floor * second_bal else float(np.clip(b / (b + w), 0.0, 1.0))
     return nat, bal
 
 
@@ -247,17 +257,24 @@ def rank_features_by_separation(flows: pd.DataFrame, feats: list[str], min_n: in
     eta2_natural   conventional eta-squared under the observed class mix; a rare family barely moves it.
     eta2_balanced  eta-squared under EQUAL class weights (definition in separation_stats); it exposes features that
                    separate a rare family. It is a diagnostic ranking, not proof of generalisation or predictive power.
-    min_class_n    smallest per-family count of finite values for that feature; low_n_families lists families below min_n.
+    min_class_n    smallest per-family count of finite values for that feature over ALL families (0 if one has none).
+    low_n_families families with 1..min_n-1 finite values: used, but their variance estimate is unreliable.
+    no_finite_families families with NO finite value for that feature: they cannot enter the weights and are listed.
+    The statistic is invariant to the scale of the transformed values; the signed-log transform itself is not.
     """
     fam = flows["family"].to_numpy()
+    all_fams = list(pd.unique(fam))
     rows = []
     for f in feats:
         z = _signed_log_frame(flows, [f])[f].to_numpy()
         m = _class_moments(z, fam)
         nat, bal = separation_stats(m)
-        low = sorted(m.index[m["n"] < min_n].astype(str))
-        rows.append((f, nat, bal, len(m), int(m["n"].min()) if len(m) else 0, ", ".join(low)))
-    out = pd.DataFrame(rows, columns=["feature", "eta2_natural", "eta2_balanced", "n_classes", "min_class_n", "low_n_families"])
+        counts = {k: int(m.loc[k, "n"]) if k in m.index else 0 for k in all_fams}
+        low = sorted(str(k) for k, c in counts.items() if 0 < c < min_n)
+        none = sorted(str(k) for k, c in counts.items() if c == 0)
+        rows.append((f, nat, bal, len(m), len(all_fams), min(counts.values()) if counts else 0, ", ".join(low), ", ".join(none)))
+    out = pd.DataFrame(rows, columns=["feature", "eta2_natural", "eta2_balanced", "n_classes_used", "n_families",
+                                      "min_class_n", "low_n_families", "no_finite_families"])
     out["rank_natural"] = out["eta2_natural"].rank(ascending=False, method="min").astype(int)
     out["rank_balanced"] = out["eta2_balanced"].rank(ascending=False, method="min").astype(int)
     return out.sort_values(["eta2_balanced", "eta2_natural"], ascending=False).reset_index(drop=True)

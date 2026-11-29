@@ -6,14 +6,20 @@ Questions it answers BEFORE any training, from the files themselves:
   1. Encoding per file (the original Thursday web-attack file is not UTF-8).
   2. Release per file: ORIGINAL / CORRECTED / INCONSISTENT / UNKNOWN, with the evidence for each call.
      Folder verdict adds MIXED. A folder with an UNKNOWN, MIXED or INCONSISTENT file is NOT clean.
+     These classes are an INFERRED SIGNATURE (header style, 'Attempted Category', date style). They have not been
+     verified against downloaded release files or their provenance (checksums, source URL).
   3. Day-first or month-first dates (only the field that varies across days can be the day).
   4. 24-hour or 12-hour clock without AM/PM, judged with afternoon-scheduled attack labels.
-Structure checks: adapter-contract columns (incl. destination IP), malformed records reconciled
-against an independent record count, blank vs unparsable timestamps.
+Structure checks: adapter-contract columns (incl. destination IP), parsed rows reconciled for EXACT equality
+against an independent logical-record count (over- and under-counts both fail), blank vs unparsable timestamps.
+Encoding: UTF-8 then CP1252 only. If neither decodes the file, detection FAILS (the file is UNKNOWN and not
+clean); Latin-1 decodes every byte string and would hide invalid input, so it is used only through the explicit
+--encoding override.
 
-STRICT (default): the first malformed record in a file is an error for that file (classification UNKNOWN).
---lenient: malformed records are skipped and COUNTED so the other evidence is still shown; the exit code
-is still non-zero. Nothing is ever skipped silently.
+STRICT (default): the first malformed record stops that file (classification UNKNOWN). Records after it were
+not evaluated; they are reported as `records_not_evaluated`, not as malformed.
+--lenient: records with more fields than the header are skipped and COUNTED so the other evidence is still shown;
+the exit code is still non-zero. Nothing is ever skipped silently.
 
 Exit codes: 0 release verdict clean | 2 no CSV files | 3 completed but NOT clean.
 Exit 0 means the release classification is unambiguous and the files parse; it does not mean timestamps
@@ -30,23 +36,51 @@ from pathlib import Path
 
 import pandas as pd
 
-ENCODINGS = ("utf-8", "cp1252", "latin-1")
+ENCODINGS = ("utf-8", "cp1252")      # automatic detection; latin-1 only as an explicit override
 CHUNK = 200_000
 SLASH = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})")
 ISO = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})")
 DEFAULT_SCHEDULE = Path(__file__).resolve().parents[1] / "configs" / "datasets" / "cic_ids2017_schedule.json"
 
-# Header aliases per adapter-contract column. tests/test_inspect_cic_release.py checks this against
-# nids_core.datasets.CICIDS2017Adapter.required_columns and nids_core.schema.normalize_columns.
-REQUIRED = {
-    "timestamp": ("timestamp",),
-    "label": ("label",),
-    "src_ip": ("source ip", "src ip"),
-    "dst_ip": ("destination ip", "dst ip"),
-}
 ORIGINAL_IP_HEADERS = {"source ip", "destination ip"}
 CORRECTED_IP_HEADERS = {"src ip", "dst ip"}
 AFTERNOON_FROM_HOUR = 13.0
+
+# Header normalisation: the adapter's own normalizer when nids_core is importable (single source of truth);
+# otherwise a verbatim local copy, which tests/test_inspect_cic_release.py keeps equal to the real one.
+_ALIASES_COPY = {"flow id": "flow_id", "src ip": "src_ip", "source ip": "src_ip", "dst ip": "dst_ip",
+                 "destination ip": "dst_ip", "src port": "src_port", "source port": "src_port", "dst port": "dst_port",
+                 "destination port": "dst_port", "timestamp": "timestamp", "label": "label",
+                 "attempted category": "attempted_category"}
+
+
+def _snake_local(name: str) -> str:
+    key = str(name).strip().lower()
+    if key in _ALIASES_COPY:
+        return _ALIASES_COPY[key]
+    return re.sub(r"[^a-z0-9]+", "_", key).strip("_")
+
+
+def _load_normalizer():
+    try:
+        import sys
+        root = str(Path(__file__).resolve().parents[1])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from nids_core.schema import snake
+        return snake, "nids_core.schema.snake"
+    except Exception:  # script copied out of the repo, or dependencies missing
+        return _snake_local, "local copy of nids_core.schema.snake"
+
+
+canonical_header, NORMALIZER = _load_normalizer()
+REQUIRED = ("timestamp", "label", "src_ip", "dst_ip")     # == CICIDS2017Adapter.required_columns (tested)
+
+
+def normalize_label(label: str) -> str:
+    """Case- and punctuation-insensitive label key: 'Web Attack \u2013 XSS', 'Web Attack - XSS' and 'Web Attack \ufffd XSS'
+    all become 'web attack xss'. Mirrored by nids_core.datasets.schedule.normalize_label (tested equal)."""
+    return re.sub(r"[^a-z0-9]+", " ", str(label).lower()).strip()
 
 
 def find_column(columns, *names):
@@ -57,9 +91,15 @@ def find_column(columns, *names):
     return None
 
 
-def detect_encoding(path: Path) -> str:
-    """First encoding that decodes the whole file; read in 8 MB blocks so memory stays flat."""
-    for enc in ENCODINGS:
+class EncodingDetectionError(ValueError):
+    pass
+
+
+def detect_encoding(path: Path, candidates=ENCODINGS) -> str:
+    """First of UTF-8, CP1252 that decodes the WHOLE file (read in 8 MB blocks, memory stays flat).
+    No silent fallback: if none decodes it, raise. Latin-1 maps every byte, so it would accept any input;
+    pass --encoding latin-1 explicitly if you decide that is correct for a file."""
+    for enc in candidates:
         try:
             with open(path, encoding=enc, newline="") as fh:
                 while fh.read(8 * 1024 * 1024):
@@ -67,7 +107,8 @@ def detect_encoding(path: Path) -> str:
             return enc
         except UnicodeDecodeError:
             continue
-    return "latin-1"
+    raise EncodingDetectionError(f"{Path(path).name}: not valid {' or '.join(candidates)}; "
+                                 "refusing to guess (use --encoding to override explicitly)")
 
 
 def load_schedule(path: Path | None = None) -> dict | None:
@@ -82,11 +123,16 @@ def _hours(hhmm: str) -> float:
     return int(h) + int(m) / 60.0
 
 
+def label_matches(label: str, prefix: str) -> bool:
+    """Whole-word prefix match on normalised keys: 'bot' matches 'Bot' but not 'Bottle'."""
+    key, pre = normalize_label(label), normalize_label(prefix)
+    return key == pre or key.startswith(pre + " ")
+
+
 def schedule_for_label(label: str, schedule: dict | None) -> list[dict]:
     if not schedule:
         return []
-    low = label.lower()
-    return [a for a in schedule["attacks"] if low.startswith(a["dataset_label_prefix"].lower())]
+    return [a for a in schedule["attacks"] if label_matches(label, a["dataset_label_prefix"])]
 
 
 def parts(series: pd.Series) -> pd.DataFrame:
@@ -102,21 +148,36 @@ def parts(series: pd.Series) -> pd.DataFrame:
 
 
 def reconcile_records(path: Path, enc: str) -> dict:
-    """Independent record count with the csv module: header, records, blank lines, ragged records."""
+    """Independent logical-record count with the csv module (same quoting and skipinitialspace as the pandas read).
+    Blank and whitespace-only lines are counted apart. `overlong` records have more fields than the header: pandas
+    refuses them (strict) or skips them (lenient). `short` records are padded by pandas, so they are only reported."""
     header: list[str] = []
-    records = blank = ragged = 0
-    with open(path, encoding=enc, newline="") as fh:
-        for i, rec in enumerate(csv.reader(fh)):
-            if i == 0:
-                header = rec
-                continue
-            if not rec:
-                blank += 1
-                continue
-            records += 1
-            if len(rec) != len(header):
-                ragged += 1
-    return {"header": [h.strip() for h in header], "records": records, "blank_lines": blank, "ragged_records": ragged}
+    out = {"records": 0, "blank_lines": 0, "short_records": 0, "overlong_records": 0, "first_overlong_line": None,
+           "count_error": None}
+    try:
+        with open(path, encoding=enc, newline="") as fh:
+            reader = csv.reader(fh, skipinitialspace=True)
+            prev_line = 0
+            for i, rec in enumerate(reader):
+                start_line = prev_line + 1
+                prev_line = reader.line_num
+                if i == 0:
+                    header = rec
+                    continue
+                if not rec or (len(rec) == 1 and not rec[0].strip()):
+                    out["blank_lines"] += 1
+                    continue
+                out["records"] += 1
+                if len(rec) > len(header):
+                    out["overlong_records"] += 1
+                    if out["first_overlong_line"] is None:
+                        out["first_overlong_line"] = start_line
+                elif len(rec) < len(header):
+                    out["short_records"] += 1
+    except csv.Error as exc:
+        out["count_error"] = str(exc)[:200]
+    out["header"] = [h.strip() for h in header]
+    return out
 
 
 def classify_release(info: dict) -> dict:
@@ -144,36 +205,58 @@ def classify_release(info: dict) -> dict:
     conflicts = []
     if original and corrected:
         conflicts = [f"original-style: {original}", f"corrected-style: {corrected}"]
-    if info.get("parse_error"):
+    if info.get("encoding_error"):
+        cls, why = "UNKNOWN", f"encoding could not be determined: {info['encoding_error']}"
+    elif info.get("parse_error"):
         cls, why = "UNKNOWN", f"file did not parse in strict mode: {info['parse_error']}"
     elif conflicts:
         cls, why = "INCONSISTENT", "signals of both releases in one file"
     elif original:
-        cls, why = "ORIGINAL", "only original-release signals: " + "; ".join(original)
+        cls, why = "ORIGINAL", "only original-release signals (inferred signature, not verified): " + "; ".join(original)
     elif corrected:
-        cls, why = "CORRECTED", "only corrected-release signals: " + "; ".join(corrected)
+        cls, why = "CORRECTED", "only corrected-release signals (inferred signature, not verified): " + "; ".join(corrected)
     else:
         cls, why = "UNKNOWN", "no positive signal for either release (e.g. no IP/timestamp columns)"
     return {"classification": cls, "reason": why, "signals_original": original, "signals_corrected": corrected,
             "conflicts": conflicts}
 
 
-def inspect_file(path: Path, strict: bool = True) -> dict:
-    enc = detect_encoding(path)
+def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -> dict:
+    """`encoding` is the explicit override (e.g. 'latin-1'); None means automatic UTF-8/CP1252 detection."""
+    info = {"file": path.name, "size_mb": round(path.stat().st_size / 1024**2, 1), "encoding": None,
+            "encoding_source": "override" if encoding else "detected", "encoding_error": None,
+            "n_columns": 0, "header_columns": [], "duplicate_header_names": [], "records_total": 0, "blank_lines": 0,
+            "short_records": 0, "ragged_records": 0, "ip_header_style": "none", "has_flow_id": False,
+            "has_attempted_category": False, "has_timestamp": False, "has_label": False, "has_src_ip": False,
+            "has_dst_ip": False, "missing_required": list(REQUIRED), "rows": 0, "parse_error": None,
+            "count_error": None, "malformed_records": 0, "first_malformed_line": None, "records_not_evaluated": 0,
+            "skipped_records": 0, "record_count_delta": 0, "reconciled": False, "first_timestamp_raw": None,
+            "last_timestamp_raw": None, "blank_timestamps": 0, "unparsable_timestamps": 0, "max_hour_token": -1,
+            "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}}
+    try:
+        enc = encoding or detect_encoding(path)
+        info["encoding"] = enc
+        with open(path, encoding=enc, newline="") as fh:
+            fh.read(1024)                                  # an explicit override that cannot decode is an error too
+    except (EncodingDetectionError, UnicodeDecodeError, LookupError) as exc:
+        info["encoding_error"] = str(exc)[:300]
+        info["release_evidence"] = classify_release(info)
+        return info
     rec = reconcile_records(path, enc)
     header = rec["header"]
     low = {h.lower() for h in header}
+    canon = {canonical_header(h) for h in header}
     orig_ip, corr_ip = bool(low & ORIGINAL_IP_HEADERS), bool(low & CORRECTED_IP_HEADERS)
-    info = {"file": path.name, "size_mb": round(path.stat().st_size / 1024**2, 1), "encoding": enc,
-            "n_columns": len(header), "header_columns": header,
-            "duplicate_header_names": sorted({h for h in header if header.count(h) > 1}),
-            "records_total": rec["records"], "blank_lines": rec["blank_lines"], "ragged_records": rec["ragged_records"],
-            "ip_header_style": "mixed" if orig_ip and corr_ip else "original" if orig_ip else "corrected" if corr_ip else "none",
-            "has_flow_id": "flow id" in low, "has_attempted_category": "attempted category" in low,
-            "has_timestamp": "timestamp" in low, "has_label": "label" in low,
-            "has_src_ip": bool(low & set(REQUIRED["src_ip"])), "has_dst_ip": bool(low & set(REQUIRED["dst_ip"])),
-            "rows": 0, "parse_error": None}
-    info["missing_required"] = [k for k, names in REQUIRED.items() if not (low & set(names))]
+    info.update({"n_columns": len(header), "header_columns": header,
+                 "duplicate_header_names": sorted({h for h in header if header.count(h) > 1}),
+                 "records_total": rec["records"], "blank_lines": rec["blank_lines"], "short_records": rec["short_records"],
+                 "ragged_records": rec["short_records"] + rec["overlong_records"], "count_error": rec["count_error"],
+                 "malformed_records": rec["overlong_records"], "first_malformed_line": rec["first_overlong_line"],
+                 "ip_header_style": "mixed" if orig_ip and corr_ip else "original" if orig_ip else "corrected" if corr_ip else "none",
+                 "has_flow_id": "flow_id" in canon, "has_attempted_category": "attempted_category" in canon,
+                 "has_timestamp": "timestamp" in canon, "has_label": "label" in canon,
+                 "has_src_ip": "src_ip" in canon, "has_dst_ip": "dst_ip" in canon,
+                 "missing_required": [k for k in REQUIRED if k not in canon]})
     ts_col = label_col = None
     first_raw = last_raw = None
     labels: dict[str, dict] = defaultdict(lambda: {"n": 0, "hmin": 99, "hmax": -1})
@@ -216,8 +299,14 @@ def inspect_file(path: Path, strict: bool = True) -> dict:
                     d["hmin"], d["hmax"] = min(d["hmin"], int(g["h"].min())), max(d["hmax"], int(g["h"].max()))
     except pd.errors.ParserError as exc:
         info["parse_error"] = str(exc).splitlines()[0][:300]
-    info["malformed_records"] = max(info["records_total"] - info["rows"], 0)
-    info["reconciled"] = info["malformed_records"] == 0 and info["parse_error"] is None
+        # Strict mode stops at the first malformed record. Everything after it was never evaluated; it is NOT
+        # all malformed. `malformed_records` stays the exact independent count of over-long records.
+        info["records_not_evaluated"] = max(info["records_total"] - info["rows"], 0)
+    delta = info["rows"] - info["records_total"]
+    info["record_count_delta"] = delta
+    info["skipped_records"] = max(-delta, 0) if (not strict and info["parse_error"] is None) else 0
+    # exact equality, nothing else counts: an over-count (parser produced MORE rows than logical records) fails too
+    info["reconciled"] = delta == 0 and info["parse_error"] is None and info["count_error"] is None
     info.update({"first_timestamp_raw": first_raw, "last_timestamp_raw": last_raw, "blank_timestamps": blank_ts,
                  "unparsable_timestamps": unparsable_ts, "max_hour_token": max_hour,
                  "date_format": "mixed" if iso_seen and slash_seen else "iso" if iso_seen else "slash" if slash_seen else "unknown",
@@ -252,12 +341,12 @@ def date_order(files: list[dict]) -> tuple[str, str]:
 
 def clock_status(files: list[dict], schedule: dict | None) -> tuple[str, str, list[str]]:
     mh = max((f.get("max_hour_token", -1) for f in files), default=-1)
-    afternoon = sorted({a["dataset_label_prefix"].lower() for a in (schedule or {}).get("attacks", [])
+    afternoon = sorted({a["dataset_label_prefix"] for a in (schedule or {}).get("attacks", [])
                         if _hours(a["start"]) >= AFTERNOON_FROM_HOUR})
     seen: dict[str, tuple[int, int]] = {}   # afternoon label -> (hour_min, hour_max) over files
     for f in files:
         for lab, d in f.get("labels", {}).items():
-            if d["hour_max"] is None or not any(lab.lower().startswith(p) for p in afternoon):
+            if d["hour_max"] is None or not any(label_matches(lab, p) for p in afternoon):
                 continue
             lo, hi = seen.get(lab, (99, -1))
             seen[lab] = (min(lo, d["hour_min"]), max(hi, d["hour_max"]))
@@ -296,14 +385,25 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
     if release not in ("ORIGINAL", "CORRECTED"):
         problems.append(f"release verdict is {release}")
     for f in files:
+        if f["encoding_error"]:
+            problems.append(f"{f['file']}: encoding not determined ({f['encoding_error']})")
+            continue
         if f["missing_required"]:
             problems.append(f"{f['file']}: missing adapter-required columns {f['missing_required']}")
         if f["parse_error"]:
-            problems.append(f"{f['file']}: strict parse error")
-        if f["malformed_records"]:
-            problems.append(f"{f['file']}: {f['malformed_records']} malformed record(s) not parsed")
-        if f["ragged_records"]:
-            problems.append(f"{f['file']}: {f['ragged_records']} record(s) with a different field count than the header")
+            problems.append(f"{f['file']}: strict parse stopped at the first malformed record (line {f['first_malformed_line']}); "
+                            f"{f['records_not_evaluated']} record(s) after it were not evaluated (not all malformed)")
+        if f["malformed_records"] and not f["parse_error"]:
+            problems.append(f"{f['file']}: {f['malformed_records']} record(s) with more fields than the header "
+                            f"(first at line {f['first_malformed_line']}); {f['skipped_records']} skipped by the lenient parse")
+        if f["short_records"]:
+            problems.append(f"{f['file']}: {f['short_records']} record(s) with fewer fields than the header")
+        if f["record_count_delta"] > 0:
+            problems.append(f"{f['file']}: parser produced {f['record_count_delta']} MORE row(s) than the independent record count (not reconciled)")
+        if f["record_count_delta"] < 0 and not f["parse_error"] and not f["malformed_records"]:
+            problems.append(f"{f['file']}: parser produced {-f['record_count_delta']} FEWER row(s) than the independent record count, unexplained by over-long records")
+        if f["count_error"]:
+            problems.append(f"{f['file']}: independent record count failed ({f['count_error']})")
         if f["unparsable_timestamps"]:
             problems.append(f"{f['file']}: {f['unparsable_timestamps']} non-blank timestamp(s) match neither known format")
     open_questions = []
@@ -315,7 +415,10 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
             "date_order_status": order_status, "date_order": order_text,
             "clock_status": clk_status, "clock": clk_text, "clock_evidence_labels": clk_labels,
             "max_hour_token_overall": max((f.get("max_hour_token", -1) for f in files), default=-1),
-            "non_utf8_files": [f["file"] for f in files if f["encoding"] != "utf-8"],
+            "release_basis": "inferred signature (header style, Attempted Category, date style); not verified against downloaded files or provenance",
+            "header_normalizer": NORMALIZER,
+            "undecodable_files": [f["file"] for f in files if f["encoding_error"]],
+            "non_utf8_files": [f["file"] for f in files if f["encoding"] not in ("utf-8", None)],
             "files_with_duplicate_header_names": [f["file"] for f in files if f["duplicate_header_names"]],
             "files_missing_required": [f["file"] for f in files if f["missing_required"]],
             "total_rows": sum(f["rows"] for f in files), "total_records": sum(f["records_total"] for f in files),
@@ -338,6 +441,7 @@ def main(argv=None) -> int:
     ap.add_argument("folder")
     ap.add_argument("--out", default=None)
     ap.add_argument("--lenient", action="store_true", help="skip and count malformed records instead of stopping at the first (exit code stays non-zero)")
+    ap.add_argument("--encoding", default=None, help="explicit encoding for every file (e.g. latin-1); default is UTF-8 then CP1252, failing if neither decodes")
     ap.add_argument("--schedule", default=None, help="schedule JSON (default configs/datasets/cic_ids2017_schedule.json)")
     a = ap.parse_args(argv)
     paths = sorted(Path(a.folder).rglob("*.csv"))
@@ -350,20 +454,23 @@ def main(argv=None) -> int:
     files = []
     for p in paths:
         print(f"... {p.name}", flush=True)
-        files.append(inspect_file(p, strict=not a.lenient))
+        files.append(inspect_file(p, strict=not a.lenient, encoding=a.encoding))
     v = verdict(files, schedule)
     print("\n=== PER FILE ===")
     for f in files:
         ev = f["release_evidence"]
         print(f"{f['file']}: {f['rows']:,} rows of {f['records_total']:,} records, {f['n_columns']} cols, {f['size_mb']} MB, "
-              f"encoding={f['encoding']}")
+              f"encoding={f['encoding']} ({f['encoding_source']})")
         print(f"    header: ip_style={f['ip_header_style']}, attempted_category={f['has_attempted_category']}, "
               f"flow_id={f['has_flow_id']}, missing_required={f['missing_required'] or 'none'}, "
               f"dup_headers={f['duplicate_header_names'] or 'none'}")
         print(f"    dates: format={f['date_format']}, max_hour={f['max_hour_token']}, first_ts={f['first_timestamp_raw']!r}, "
               f"blank_ts={f['blank_timestamps']}, unparsable_ts={f['unparsable_timestamps']}")
-        print(f"    integrity: malformed={f['malformed_records']}, ragged={f['ragged_records']}, blank_lines={f['blank_lines']}, "
-              f"parse_error={f['parse_error'] or 'none'}")
+        print(f"    integrity: records={f['records_total']:,} parsed={f['rows']:,} delta={f['record_count_delta']:+d} reconciled={f['reconciled']}, "
+              f"overlong={f['malformed_records']} (first line {f['first_malformed_line']}), short={f['short_records']}, "
+              f"not_evaluated={f['records_not_evaluated']}, blank_lines={f['blank_lines']}, parse_error={f['parse_error'] or 'none'}")
+        if f["encoding_error"]:
+            print(f"    ENCODING ERROR: {f['encoding_error']}")
         print(f"    release: {ev['classification']} ({ev['reason']})")
         for lab, d in f.get("labels", {}).items():
             print(f"      {lab!r:34} n={d['n']:>9,}  hours in file {d['hour_min']}-{d['hour_max']}   {plausibility(lab, d, schedule)}")

@@ -101,7 +101,9 @@ def test_single_class_and_empty_are_zero():
 
 
 def test_rare_class_is_exact_and_visible_in_balanced_statistic():
-    """200,000 benign + 20 Heartbleed: a 60k random sample would expect only ~6 Heartbleed rows (sometimes none)."""
+    """200,000 benign + 20 Heartbleed. A 60,000-row random sample holds 60,000 * 20 / 200,020 ~ 6.0 Heartbleed rows on
+    average (P(zero) ~ 0.25%), so a 20-row class would be estimated from about six rows: noisy, though rarely absent.
+    The ranking here uses every row, so its Heartbleed mean and variance come from all 20."""
     rng = np.random.default_rng(7)
     benign = rng.normal(0.0, 1.0, 200_000)
     hb = rng.normal(5.0, 1.0, 20)
@@ -114,6 +116,39 @@ def test_rare_class_is_exact_and_visible_in_balanced_statistic():
     assert r.index[0] == "x"
     t = viz.family_sample_table(fl)
     assert t.loc["Heartbleed", "flows"] == 20 and bool(t.loc["Heartbleed", "low_n"]) and not t.loc["BENIGN", "low_n"]
+
+
+def test_eta2_is_scale_invariant_including_tiny_scales():
+    rng = np.random.default_rng(11)
+    g = np.repeat(["BENIGN", "DoS", "Heartbleed"], [3000, 400, 25])
+    v = rng.normal(loc=np.repeat([0.0, 0.7, 3.0], [3000, 400, 25]), scale=1.0)
+    base = viz.separation_stats(viz._class_moments(v, g))
+    assert 0 < base[0] < 1 and 0 < base[1] < 1
+    for scale in (1e-8, 1e-3, 1e3, 1e8):
+        got = viz.separation_stats(viz._class_moments(v * scale, g))
+        assert got == pytest.approx(base, rel=1e-9), scale
+
+
+def test_constant_feature_stays_zero_at_every_scale():
+    g = np.repeat(["A", "B"], [50, 5])
+    for c in (0.0, 1.0, 1e-8, 123456.789, 1e8, -3e-9):
+        assert viz.separation_stats(viz._class_moments(np.full(55, c), g)) == (0.0, 0.0), c
+
+
+def test_tiny_but_real_signal_is_not_mistaken_for_constant():
+    g = np.repeat(["A", "B"], [100, 100])
+    v = np.r_[np.zeros(100), np.ones(100)] * 1e-8
+    assert viz.separation_stats(viz._class_moments(v, g)) == pytest.approx((1.0, 1.0))
+
+
+def test_families_without_any_finite_value_are_reported_per_feature():
+    fl = pd.DataFrame({"family": ["BENIGN"] * 60 + ["DoS"] * 40 + ["Heartbleed"] * 5,
+                       "x": np.r_[np.arange(60.0), np.arange(40.0) + 5, np.full(5, np.nan)],
+                       "y": np.r_[np.arange(60.0), np.arange(40.0) + 5, np.arange(5.0)]})
+    r = viz.rank_features_by_separation(fl, ["x", "y"]).set_index("feature")
+    assert r.loc["x", "no_finite_families"] == "Heartbleed" and r.loc["x", "min_class_n"] == 0
+    assert r.loc["x", "n_classes_used"] == 2 and r.loc["x", "n_families"] == 3
+    assert r.loc["y", "no_finite_families"] == "" and r.loc["y", "low_n_families"] == "Heartbleed" and r.loc["y", "min_class_n"] == 5
 
 
 def test_family_table_lists_every_family_even_with_one_row(processed):

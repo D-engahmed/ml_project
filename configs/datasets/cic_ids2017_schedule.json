@@ -11,14 +11,15 @@
     "The page states no time zone.",
     "The page mixes a.m./p.m. markers with 24-hour times, sometimes inconsistently (e.g. '14:00 - 15:00 p.m.').",
     "Entries marked 'envelope' have several sub-windows; start/end are the first start and last end, so quiet gaps inside them exist.",
-    "A match with this schedule is NOT evidence that timestamps were parsed correctly; a mismatch is a reason to look."
+    "A match with this schedule is NOT evidence that timestamps were parsed correctly; a mismatch is a reason to look.",
+    "The authors of the improved CIC-IDS2017 release state that the originally published attack timing windows are not fully accurate (relayed in an external review; we have not yet checked the paper). Treat every window here as approximate."
   ],
   "normalisation": "start/end are 'HH:MM' on a 24-hour clock chosen so that the interval is plausible; source_text keeps the page's own wording.",
   "attacks": [
     {
       "day": "Tuesday",
       "page_name": "FTP-Patator",
-      "dataset_label_prefix": "ftp-patator",
+      "dataset_label_prefix": "ftp patator",
       "source_text": "9:20 – 10:20 a.m.",
       "start": "09:20",
       "end": "10:20",
@@ -29,7 +30,7 @@
     {
       "day": "Tuesday",
       "page_name": "SSH-Patator",
-      "dataset_label_prefix": "ssh-patator",
+      "dataset_label_prefix": "ssh patator",
       "source_text": "14:00 – 15:00 p.m.",
       "start": "14:00",
       "end": "15:00",
@@ -95,7 +96,7 @@
     {
       "day": "Thursday",
       "page_name": "Web Attack – Brute Force",
-      "dataset_label_prefix": "web attack",
+      "dataset_label_prefix": "web attack brute force",
       "source_text": "9:20 – 10 a.m.",
       "start": "09:20",
       "end": "10:00",
@@ -106,7 +107,7 @@
     {
       "day": "Thursday",
       "page_name": "Web Attack – XSS",
-      "dataset_label_prefix": "web attack",
+      "dataset_label_prefix": "web attack xss",
       "source_text": "10:15 – 10:35 a.m.",
       "start": "10:15",
       "end": "10:35",
@@ -117,7 +118,7 @@
     {
       "day": "Thursday",
       "page_name": "Web Attack – Sql Injection",
-      "dataset_label_prefix": "web attack",
+      "dataset_label_prefix": "web attack sql injection",
       "source_text": "10:40 – 10:42 a.m.",
       "start": "10:40",
       "end": "10:42",
@@ -169,5 +170,6 @@
       "ampm_marker_in_source": "none",
       "note": ""
     }
-  ]
+  ],
+  "label_matching": "dataset_label_prefix is compared with the dataset label after normalisation (lower case, every run of non-alphanumeric characters becomes one space, so en dash, hyphen and a damaged dash all match) as a whole-word prefix. Each prefix must select exactly one entry for its own label; validate_schedule rejects ambiguous prefixes."
 }

@@ -22,6 +22,22 @@ class ScheduleError(ValueError):
     pass
 
 
+def normalize_label(label: str) -> str:
+    """Lower case, every run of non-alphanumerics becomes one space. 'Web Attack \u2013 XSS', 'Web Attack - XSS' and a
+    damaged dash all give 'web attack xss'. Mirrored in scripts/inspect_cic_release.py (tests keep them equal)."""
+    return re.sub(r"[^a-z0-9]+", " ", str(label).lower()).strip()
+
+
+def label_matches(label: str, prefix: str) -> bool:
+    key, pre = normalize_label(label), normalize_label(prefix)
+    return key == pre or key.startswith(pre + " ")
+
+
+def entries_for_label(label: str, sched: dict) -> list[dict]:
+    """Schedule rows that belong to this dataset label. For a published label this is exactly one row."""
+    return [a for a in sched["attacks"] if label_matches(label, a["dataset_label_prefix"])]
+
+
 def hours(hhmm: str) -> float:
     h, m = hhmm.split(":")
     return int(h) + int(m) / 60.0
@@ -49,6 +65,11 @@ def validate_schedule(sched: dict) -> None:
             raise ScheduleError(f"{a['page_name']}: times must be HH:MM")
         if hours(a["start"]) >= hours(a["end"]):
             raise ScheduleError(f"{a['page_name']}: start must be before end")
+    prefixes = [a["dataset_label_prefix"] for a in sched.get("attacks", [])]
+    for a in sched.get("attacks", []):
+        own = [b["page_name"] for b in sched["attacks"] if label_matches(a["dataset_label_prefix"], b["dataset_label_prefix"])]
+        if len(own) != 1 or prefixes.count(a["dataset_label_prefix"]) != 1:
+            raise ScheduleError(f"{a['page_name']}: label prefix {a['dataset_label_prefix']!r} is ambiguous with {own}")
 
 
 def family_of(entry: dict, rules: dict[str, list[str]]) -> str:

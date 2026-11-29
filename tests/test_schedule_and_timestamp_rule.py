@@ -49,6 +49,28 @@ def test_afternoon_prefixes_drive_the_clock_check():
     assert {"ddos", "heartbleed", "portscan"} <= set(afternoon_prefixes(load_schedule()))
 
 
+def test_ambiguous_label_prefixes_are_rejected():
+    s = copy.deepcopy(load_schedule())
+    xss = next(a for a in s["attacks"] if a["page_name"] == "Web Attack – XSS")
+    xss["dataset_label_prefix"] = "web attack"                   # the old family-wide prefix swallows the other two
+    with pytest.raises(ScheduleError, match="ambiguous"):
+        validate_schedule(s)
+    s2 = copy.deepcopy(load_schedule())
+    s2["attacks"][1]["dataset_label_prefix"] = s2["attacks"][0]["dataset_label_prefix"]
+    with pytest.raises(ScheduleError, match="ambiguous"):
+        validate_schedule(s2)
+
+
+def test_web_attack_labels_resolve_to_their_own_rows_and_family_plot_keeps_all_three():
+    from nids_core.datasets.schedule import entries_for_label
+    s = load_schedule()
+    got = {lab: [(a["start"], a["end"]) for a in entries_for_label(lab, s)] for lab in
+           ["Web Attack – Brute Force", "Web Attack – XSS", "Web Attack – Sql Injection"]}
+    assert got == {"Web Attack – Brute Force": [("09:20", "10:00")], "Web Attack – XSS": [("10:15", "10:35")],
+                   "Web Attack – Sql Injection": [("10:40", "10:42")]}
+    assert len(windows_by_family(s, RULES)["WebAttack"]) == 3
+
+
 @pytest.mark.parametrize("mutate", [
     lambda s: s.update(use="proof"),
     lambda s: s.update(source_uncertainty=[]),
