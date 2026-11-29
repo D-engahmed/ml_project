@@ -129,9 +129,34 @@ def test_eta2_is_scale_invariant_including_tiny_scales():
         assert got == pytest.approx(base, rel=1e-9), scale
 
 
+def test_eta2_is_translation_invariant_reviewer_example():
+    """Two classes of 10 values, means -1 and +1, within-class variance 1: eta2 is 0.5 for both statistics.
+    Adding the same constant to every value must not change that, however large the constant."""
+    base = np.array([-1.0 - 1.0, -1.0 + 1.0] * 5 + [1.0 - 1.0, 1.0 + 1.0] * 5)      # class A: mean -1, var 1; class B: mean 1, var 1
+    g = np.repeat(["A", "B"], 10)
+    assert viz.separation_stats(viz._class_moments(base, g)) == pytest.approx((0.5, 0.5))
+    for shift in (-2e12, 1e6, 2e12, 1e15):
+        got = viz.separation_stats(viz._class_moments(base + shift, g))
+        assert got == pytest.approx((0.5, 0.5), rel=1e-6), shift
+
+
+def test_eta2_is_translation_and_scale_invariant_on_random_data():
+    rng = np.random.default_rng(5)
+    g = np.repeat(["BENIGN", "DoS", "Heartbleed"], [2000, 300, 20])
+    v = rng.normal(loc=np.repeat([0.0, 0.5, 2.0], [2000, 300, 20]), scale=1.0)
+    base = viz.separation_stats(viz._class_moments(v, g))
+    for shift, scale in [(1e9, 1.0), (-1e9, 1.0), (1e-2, 1e-8), (-5e3, 1e8)]:
+        got = viz.separation_stats(viz._class_moments(v * scale + shift, g))
+        assert got == pytest.approx(base, rel=1e-5), (shift, scale)
+    # A shift of 2e12 leaves float64 only ~2.4e-4 of resolution, so the INPUT is quantised before our code sees it
+    # (a property of the representation, not of the statistic); the result still agrees to about 1e-4 relative.
+    got = viz.separation_stats(viz._class_moments(v + 2e12, g))
+    assert got == pytest.approx(base, rel=1e-3)
+
+
 def test_constant_feature_stays_zero_at_every_scale():
     g = np.repeat(["A", "B"], [50, 5])
-    for c in (0.0, 1.0, 1e-8, 123456.789, 1e8, -3e-9):
+    for c in (0.0, 1.0, 1e-8, 123456.789, 1e8, -3e-9, 2e12, -2e12):
         assert viz.separation_stats(viz._class_moments(np.full(55, c), g)) == (0.0, 0.0), c
 
 

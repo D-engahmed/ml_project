@@ -114,3 +114,21 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
     if [str(t) for t in got] != expected:
         return GateResult(False, [f"loader output {[str(t) for t in got]} != expected {expected} for the canary"], rule)
     return GateResult(True, [], rule)
+
+
+def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
+    """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
+
+    The clock is judged on its own: ISO dates make day/month order irrelevant but say nothing about whether hour
+    values are on a 24-hour clock, so a 12H_SUSPECTED or UNDETERMINED clock blocks ISO files too. Only a 24H clock
+    passes without a separately justified exception.
+    """
+    problems = list(verdict.get("problems", []))             # release not clean, columns, malformed rows, bad timestamps
+    problems += gate.reasons                                 # no valid rule, or the loader does not apply it
+    clock = verdict.get("clock_status")
+    if clock != "24H":
+        problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
+    order = verdict.get("date_order_status")
+    if order in ("AMBIGUOUS", "CONFLICT", "UNKNOWN"):
+        problems.append(f"date order is {order}: {verdict.get('date_order', 'no detail')}")
+    return problems

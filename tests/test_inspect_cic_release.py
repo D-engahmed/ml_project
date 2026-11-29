@@ -150,10 +150,25 @@ def test_strict_mode_separates_first_malformed_record_from_unevaluated_records(t
     f = mod.inspect_file(tmp_path / "bad.csv", strict=True)
     assert f["parse_error"] and f["release_evidence"]["classification"] == "UNKNOWN"
     assert f["malformed_records"] == 1 and f["first_malformed_line"] == 3           # exactly one record is malformed
-    assert f["records_not_evaluated"] == 4 and f["records_not_evaluated"] > f["malformed_records"]
+    assert f["records_not_returned_by_pandas"] == 4 and f["records_not_returned_by_pandas"] > f["malformed_records"]
+    assert f["rows"] + f["records_not_returned_by_pandas"] == f["records_total"]
     assert not f["reconciled"]
     msg = " ".join(run(tmp_path)["problems"])
     assert "first malformed record (line 3)" in msg and "not all malformed" in msg
+    assert "not returned or evaluated" in msg and "can include valid records in the failing chunk" in msg
+    assert "were not evaluated" not in msg                              # the old, inaccurate wording
+
+
+def test_not_returned_count_depends_on_chunking_and_includes_valid_records(tmp_path, monkeypatch):
+    """Pandas fails a whole chunk. The count of records it did not return is therefore a chunk artefact that
+    contains valid records, and must never be read as a count of malformed records."""
+    write(tmp_path / "bad.csv", BAD)
+    whole = mod.inspect_file(tmp_path / "bad.csv", strict=True)
+    monkeypatch.setattr(mod, "CHUNK", 1)
+    small = mod.inspect_file(tmp_path / "bad.csv", strict=True)
+    assert whole["malformed_records"] == small["malformed_records"] == 1                  # the true count never changes
+    assert small["rows"] >= whole["rows"] and small["records_not_returned_by_pandas"] <= whole["records_not_returned_by_pandas"]
+    assert whole["records_not_returned_by_pandas"] - whole["malformed_records"] >= 3      # valid records are in the count
     assert mod.main([str(tmp_path)]) == 3
 
 
@@ -163,7 +178,7 @@ def test_lenient_mode_counts_skipped_records_and_still_fails(tmp_path):
     assert f["parse_error"] is None and f["rows"] == 3 and f["records_total"] == 4
     assert f["record_count_delta"] == -1 and f["skipped_records"] == 1 and f["malformed_records"] == 1
     assert f["ragged_records"] == 1 and not f["reconciled"]                          # skipping is never 'reconciled'
-    assert f["records_not_evaluated"] == 0
+    assert f["records_not_returned_by_pandas"] == 0
     assert any("1 skipped by the lenient parse" in p for p in run(tmp_path, strict=False)["problems"])
     assert mod.main([str(tmp_path), "--lenient"]) == 3
 

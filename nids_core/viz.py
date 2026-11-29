@@ -210,14 +210,20 @@ def family_sample_table(flows: pd.DataFrame, min_n: int = LOW_N) -> pd.DataFrame
 
 
 def _class_moments(values: np.ndarray, groups: np.ndarray) -> pd.DataFrame:
-    """Exact per-class count, mean and population variance of the finite values."""
+    """Exact per-class count, mean and population variance of the finite values.
+
+    Values are first shifted by the smallest finite value, so the class means are means of (x - min). That makes the
+    result translation-equivariant by construction (adding c to every value changes nothing) and makes a constant
+    feature exactly zero everywhere, without any tolerance. eta-squared only uses differences of class means and
+    within-class variances, which a common shift leaves unchanged.
+    """
     ok = np.isfinite(values)
-    g = pd.Series(values[ok]).groupby(groups[ok], observed=True)
+    if not ok.any():
+        return pd.DataFrame({"n": [], "mean": [], "var": []})
+    v = values[ok]
+    g = pd.Series(v - v.min()).groupby(groups[ok], observed=True)
     out = pd.DataFrame({"n": g.size(), "mean": g.mean(), "var": g.var(ddof=0)})
     return out[out["n"] > 0]
-
-
-REL_STD_CONSTANT = 1e-12   # relative standard deviation below which a feature counts as constant
 
 
 def separation_stats(m: pd.DataFrame) -> tuple[float, float]:
@@ -231,23 +237,20 @@ def separation_stats(m: pd.DataFrame) -> tuple[float, float]:
     This is the variance decomposition (law of total variance) of the mixture in which every class is equally
     likely, so B, W >= 0 gives 0 <= eta2_balanced <= 1.
 
-    Numerical policy (scale-relative, so multiplying a feature by any constant changes nothing): the feature is
-    treated as constant, and both statistics are 0, when the total variance of the weighting in use is below
-    REL_STD_CONSTANT**2 times that weighting's second moment (its own float-noise floor). A class with one value
-    contributes v_k = 0 but still counts as a class (see the low_n flags).
+    Both statistics depend only on differences of class means and on within-class variances, so they are invariant to
+    adding a constant to every value and to multiplying every value by a nonzero constant. There is no tolerance:
+    when both variance components are exactly zero (a constant feature, which `_class_moments` makes exactly zero)
+    the result is defined as 0. A class with one value contributes v_k = 0 but still counts as a class (low_n flags).
     """
     if len(m) == 0:
         return 0.0, 0.0
     n, mu, var = m["n"].to_numpy(float), m["mean"].to_numpy(float), m["var"].to_numpy(float)
-    floor = REL_STD_CONSTANT ** 2
     grand = (n * mu).sum() / n.sum()
     ssb, ssw = (n * (mu - grand) ** 2).sum(), (n * var).sum()
-    second_nat = (n * (mu ** 2 + var)).sum()
-    nat = 0.0 if (ssb + ssw) <= floor * second_nat else float(np.clip(ssb / (ssb + ssw), 0.0, 1.0))
+    nat = 0.0 if (ssb + ssw) <= 0.0 else float(np.clip(ssb / (ssb + ssw), 0.0, 1.0))
     b = ((mu - mu.mean()) ** 2).mean()
     w = var.mean()
-    second_bal = (mu ** 2 + var).mean()
-    bal = 0.0 if (b + w) <= floor * second_bal else float(np.clip(b / (b + w), 0.0, 1.0))
+    bal = 0.0 if (b + w) <= 0.0 else float(np.clip(b / (b + w), 0.0, 1.0))
     return nat, bal
 
 
@@ -260,7 +263,7 @@ def rank_features_by_separation(flows: pd.DataFrame, feats: list[str], min_n: in
     min_class_n    smallest per-family count of finite values for that feature over ALL families (0 if one has none).
     low_n_families families with 1..min_n-1 finite values: used, but their variance estimate is unreliable.
     no_finite_families families with NO finite value for that feature: they cannot enter the weights and are listed.
-    The statistic is invariant to the scale of the transformed values; the signed-log transform itself is not.
+    The statistic is invariant to scale and to a common shift of the transformed values; the signed-log transform itself is neither.
     """
     fam = flows["family"].to_numpy()
     all_fams = list(pd.unique(fam))

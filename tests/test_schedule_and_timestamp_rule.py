@@ -13,10 +13,12 @@ from nids_core.datasets.schedule import (
     windows_by_family,
 )
 from nids_core.datasets.timestamp_rule import (
+    GateResult,
     TimestampRule,
     TimestampRuleError,
     evaluate_timestamp_gate,
     parse_timestamp_rule,
+    time_gate_problems,
 )
 
 RULES = load_dataset_config("cic_ids2017")["labels"]["families"]
@@ -175,3 +177,26 @@ def test_real_loader_does_not_consume_a_rule_in_phase_a():
     cfg = load_dataset_config("cic_ids2017")
     r = evaluate_timestamp_gate(cfg, data, ["slash"])
     assert not r.is_open
+
+
+# ---- clock is judged on its own, also for ISO dates ----------------------------------------------------
+def _verdict(clock, order="NOT_APPLICABLE", problems=()):
+    return {"problems": list(problems), "clock_status": clock, "clock": f"clock {clock}",
+            "date_order_status": order, "date_order": f"order {order}"}
+
+
+OPEN = GateResult(True, [])
+
+
+@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "UNDETERMINED", "CONFLICT"])
+def test_unresolved_clock_blocks_even_when_date_order_is_not_applicable(clock):
+    problems = time_gate_problems(_verdict(clock, "NOT_APPLICABLE"), OPEN)
+    assert any(f"clock is {clock}" in p for p in problems)
+
+
+def test_only_a_24h_clock_with_a_clean_verdict_passes():
+    assert time_gate_problems(_verdict("24H", "NOT_APPLICABLE"), OPEN) == []
+    assert time_gate_problems(_verdict("24H", "DAY_FIRST"), OPEN) == []
+    assert time_gate_problems(_verdict("24H", "AMBIGUOUS"), OPEN)            # date order is judged separately
+    assert time_gate_problems(_verdict("24H", problems=["release verdict is MIXED"]), OPEN) == ["release verdict is MIXED"]
+    assert time_gate_problems(_verdict("24H"), GateResult(False, ["no rule"])) == ["no rule"]

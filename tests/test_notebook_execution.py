@@ -65,3 +65,51 @@ def test_real_mode_gate_stops_on_unknown_release(tmp_path, monkeypatch):
     with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
         client.execute()
     assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "UNKNOWN" in str(exc.value)
+
+
+# ---- ISO dates must not bypass the clock gate -----------------------------------------------------------------
+ISO_HEAD = "Flow ID,Src IP,Src Port,Dst IP,Dst Port,Timestamp,Flow Duration,Label,Attempted Category"
+
+
+def _iso_folder(tmp_path, rows):
+    lines = [ISO_HEAD] + [f"f{i},10.0.0.1,5,10.0.0.2,80,{ts},10,{lab},-1" for i, (ts, lab) in enumerate(rows)]
+    (tmp_path / "iso.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _run_through_gate(tmp_path, monkeypatch):
+    """Execute notebook 01 up to and including the time gate cell only."""
+    nbclient = pytest.importorskip("nbclient")
+    monkeypatch.setenv("SENTINELX_MODE", "real")
+    monkeypatch.setenv("SENTINELX_RAW_DIR", str(tmp_path))
+    nb = nbformat.read(NB, as_version=4)
+    last = max(i for i, c in enumerate(nb.cells) if c.cell_type == "code" and "TIME / FORMAT GATE FAILED" in c.source)
+    nb.cells = nb.cells[: last + 1]
+    client = nbclient.NotebookClient(nb, timeout=300, kernel_name="python3", resources={"metadata": {"path": str(NB.parent)}})
+    return nbclient, nb, client
+
+
+def test_iso_dates_with_12h_suspected_clock_stop_the_gate(tmp_path, monkeypatch):
+    _iso_folder(tmp_path, [("2017-07-07 03:56:00", "DDoS"), ("2017-07-07 04:10:00", "DDoS"),
+                           ("2017-07-07 09:00:00", "BENIGN"), ("2017-07-07 10:00:00", "BENIGN")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "clock is 12H_SUSPECTED" in str(exc.value)
+
+
+def test_iso_dates_with_undetermined_clock_stop_the_gate(tmp_path, monkeypatch):
+    _iso_folder(tmp_path, [("2017-07-04 09:30:00", "FTP-Patator"), ("2017-07-04 10:00:00", "BENIGN"),
+                           ("2017-07-04 11:00:00", "BENIGN")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "clock is UNDETERMINED" in str(exc.value)
+
+
+def test_iso_dates_with_24h_clock_pass_the_clock_gate(tmp_path, monkeypatch):
+    _iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS"),
+                           ("2017-07-07 09:00:00", "BENIGN"), ("2017-07-07 14:00:00", "BENIGN")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    client.execute()                                                  # no exception: the gate did not stop the notebook
+    text = "".join(str(o.get("text", "")) for c in nb.cells if c.cell_type == "code" for o in c.outputs)
+    assert "Gate passed." in text

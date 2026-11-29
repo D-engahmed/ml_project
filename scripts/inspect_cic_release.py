@@ -16,8 +16,9 @@ Encoding: UTF-8 then CP1252 only. If neither decodes the file, detection FAILS (
 clean); Latin-1 decodes every byte string and would hide invalid input, so it is used only through the explicit
 --encoding override.
 
-STRICT (default): the first malformed record stops that file (classification UNKNOWN). Records after it were
-not evaluated; they are reported as `records_not_evaluated`, not as malformed.
+STRICT (default): the first malformed record stops that file (classification UNKNOWN). Records pandas did not
+return are reported as `records_not_returned_by_pandas`. Pandas fails a whole chunk, so this count can include
+valid records before the malformed one; it is not a count of malformed records (`malformed_records` is).
 --lenient: records with more fields than the header are skipped and COUNTED so the other evidence is still shown;
 the exit code is still non-zero. Nothing is ever skipped silently.
 
@@ -229,7 +230,7 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
             "short_records": 0, "ragged_records": 0, "ip_header_style": "none", "has_flow_id": False,
             "has_attempted_category": False, "has_timestamp": False, "has_label": False, "has_src_ip": False,
             "has_dst_ip": False, "missing_required": list(REQUIRED), "rows": 0, "parse_error": None,
-            "count_error": None, "malformed_records": 0, "first_malformed_line": None, "records_not_evaluated": 0,
+            "count_error": None, "malformed_records": 0, "first_malformed_line": None, "records_not_returned_by_pandas": 0,
             "skipped_records": 0, "record_count_delta": 0, "reconciled": False, "first_timestamp_raw": None,
             "last_timestamp_raw": None, "blank_timestamps": 0, "unparsable_timestamps": 0, "max_hour_token": -1,
             "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}}
@@ -299,9 +300,9 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
                     d["hmin"], d["hmax"] = min(d["hmin"], int(g["h"].min())), max(d["hmax"], int(g["h"].max()))
     except pd.errors.ParserError as exc:
         info["parse_error"] = str(exc).splitlines()[0][:300]
-        # Strict mode stops at the first malformed record. Everything after it was never evaluated; it is NOT
-        # all malformed. `malformed_records` stays the exact independent count of over-long records.
-        info["records_not_evaluated"] = max(info["records_total"] - info["rows"], 0)
+        # Strict mode stops at the first malformed record. Pandas fails the whole chunk that contains it, so the
+        # records it did not return include valid ones. `malformed_records` stays the exact independent count.
+        info["records_not_returned_by_pandas"] = max(info["records_total"] - info["rows"], 0)
     delta = info["rows"] - info["records_total"]
     info["record_count_delta"] = delta
     info["skipped_records"] = max(-delta, 0) if (not strict and info["parse_error"] is None) else 0
@@ -392,7 +393,9 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
             problems.append(f"{f['file']}: missing adapter-required columns {f['missing_required']}")
         if f["parse_error"]:
             problems.append(f"{f['file']}: strict parse stopped at the first malformed record (line {f['first_malformed_line']}); "
-                            f"{f['records_not_evaluated']} record(s) after it were not evaluated (not all malformed)")
+                            f"pandas returned {f['rows']} of {f['records_total']} records before failing; "
+                            f"{f['records_not_returned_by_pandas']} record(s) were not returned or evaluated, which can include valid "
+                            f"records in the failing chunk (not all malformed; {f['malformed_records']} confirmed malformed)")
         if f["malformed_records"] and not f["parse_error"]:
             problems.append(f"{f['file']}: {f['malformed_records']} record(s) with more fields than the header "
                             f"(first at line {f['first_malformed_line']}); {f['skipped_records']} skipped by the lenient parse")
@@ -468,7 +471,7 @@ def main(argv=None) -> int:
               f"blank_ts={f['blank_timestamps']}, unparsable_ts={f['unparsable_timestamps']}")
         print(f"    integrity: records={f['records_total']:,} parsed={f['rows']:,} delta={f['record_count_delta']:+d} reconciled={f['reconciled']}, "
               f"overlong={f['malformed_records']} (first line {f['first_malformed_line']}), short={f['short_records']}, "
-              f"not_evaluated={f['records_not_evaluated']}, blank_lines={f['blank_lines']}, parse_error={f['parse_error'] or 'none'}")
+              f"not_returned_by_pandas={f['records_not_returned_by_pandas']}, blank_lines={f['blank_lines']}, parse_error={f['parse_error'] or 'none'}")
         if f["encoding_error"]:
             print(f"    ENCODING ERROR: {f['encoding_error']}")
         print(f"    release: {ev['classification']} ({ev['reason']})")
