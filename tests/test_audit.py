@@ -49,3 +49,21 @@ def test_cli_writes_report(tmp_path, raw_flows, capsys):
 def test_format_report_runs(tmp_path, raw_flows, cfg):
     rep = audit_files([_write(tmp_path, raw_flows, "c.csv", "corrected")], cfg)
     assert "Labels:" in format_report(rep)
+
+
+def test_unparsed_timestamps_are_a_gate_not_a_statistic(tmp_path, raw_flows, cfg, capsys):
+    raw = raw_flows.copy()
+    raw["Timestamp"] = raw["Timestamp"].astype("string")
+    raw.loc[raw.index[:3], "Timestamp"] = "2017-07-07 15:99"          # invalid minute
+    raw.loc[raw.index[3], "Timestamp"] = None                         # blank
+    path = _write(tmp_path, raw, "t.csv", "corrected")
+    rep = audit_files([path], cfg)
+    assert rep["gate_columns_ok"] and not rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 4
+    assert any(w.startswith("GATE FAIL") and "timestamp" in w for w in rep["warnings"])
+    assert main([path, "--out", str(tmp_path / "out")]) == 1          # the CLI exits non-zero
+    assert "GATE timestamps ok: False" in capsys.readouterr().out
+
+
+def test_clean_timestamps_keep_the_gate_open(tmp_path, raw_flows, cfg):
+    rep = audit_files([_write(tmp_path, raw_flows, "c.csv", "corrected")], cfg)
+    assert rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 0

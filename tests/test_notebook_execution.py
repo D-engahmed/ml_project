@@ -113,3 +113,43 @@ def test_iso_dates_with_24h_clock_pass_the_clock_gate(tmp_path, monkeypatch):
     client.execute()                                                  # no exception: the gate did not stop the notebook
     text = "".join(str(o.get("text", "")) for c in nb.cells if c.cell_type == "code" for o in c.outputs)
     assert "Gate passed." in text
+
+
+@pytest.mark.parametrize("ts,fragment", [
+    ("2017-07-07 99:99", "invalid timestamp"), ("2017-07-07 15:99", "invalid timestamp"),
+    ("2017-07-07 15:56:99", "invalid timestamp"), ("2017-02-30 15:56", "invalid timestamp"),
+    ("2017-02-29 15:56", "invalid timestamp"), ("2017-07-07 15:56:00 PM", "invalid timestamp"),
+])
+def test_invalid_iso_timestamps_stop_the_notebook_gate(tmp_path, monkeypatch, ts, fragment):
+    _iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS"), (ts, "DDoS")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    msg = str(exc.value)
+    assert "TIME / FORMAT GATE FAILED" in msg and fragment in msg and "clock is INVALID" in msg
+
+
+def test_leap_day_iso_timestamp_does_not_trip_the_gate(tmp_path, monkeypatch):
+    _iso_folder(tmp_path, [("2016-02-29 15:56:00", "DDoS"), ("2016-02-29 16:05:00", "DDoS")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    client.execute()
+    assert "Gate passed." in "".join(str(o.get("text", "")) for c in nb.cells if c.cell_type == "code" for o in c.outputs)
+
+
+def test_mixed_hours_within_one_label_stop_the_gate_even_with_iso_dates(tmp_path, monkeypatch):
+    _iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 03:58:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS")])
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "clock is CONFLICT" in str(exc.value)
+
+
+def test_ambiguous_slash_dates_stop_the_notebook_gate(tmp_path, monkeypatch):
+    head = "Flow ID, Source IP, Source Port, Destination IP, Destination Port, Timestamp, Flow Duration, Label"
+    rows = [f"f{i},10.0.0.1,5,10.0.0.2,80,{d}/7/2017 {h}:15,10,{lab}" for i, (d, h, lab) in
+            enumerate([(7, 15, "DDoS"), (6, 9, "BENIGN")])]
+    (tmp_path / "orig.csv").write_text("\n".join([head] + rows) + "\n", encoding="utf-8")
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "date order is AMBIGUOUS" in str(exc.value) and "explicit timestamp rule" in str(exc.value)

@@ -8,10 +8,14 @@ Questions it answers BEFORE any training, from the files themselves:
      Folder verdict adds MIXED. A folder with an UNKNOWN, MIXED or INCONSISTENT file is NOT clean.
      These classes are an INFERRED SIGNATURE (header style, 'Attempted Category', date style). They have not been
      verified against downloaded release files or their provenance (checksums, source URL).
-  3. Day-first or month-first dates (only the field that varies across days can be the day).
-  4. 24-hour or 12-hour clock without AM/PM, judged with afternoon-scheduled attack labels.
+  3. Timestamp validity: every value is validated as a WHOLE string (hour 0-23, minute and second 0-59, real calendar
+     dates including leap days, no trailing text). ISO dates get the same clock checks as slash dates.
+  4. Day-first or month-first slash dates. Only a value that is a real date in ONE reading is evidence; otherwise
+     the order is AMBIGUOUS (with a clearly labelled hint) and an explicit rule must settle it. Never guessed.
+  5. Clock: 24H needs positive evidence from afternoon-scheduled labels sitting inside their own published
+     windows. Mixed low/high-hour representations within a label, contradictions and invalid timestamps are never 24H.
 Structure checks: adapter-contract columns (incl. destination IP), parsed rows reconciled for EXACT equality
-against an independent logical-record count (over- and under-counts both fail), blank vs unparsable timestamps.
+against an independent logical-record count (over- and under-counts both fail), blank vs invalid timestamps.
 Encoding: UTF-8 then CP1252 only. If neither decodes the file, detection FAILS (the file is UNKNOWN and not
 clean); Latin-1 decodes every byte string and would hide invalid input, so it is used only through the explicit
 --encoding override.
@@ -35,12 +39,17 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 ENCODINGS = ("utf-8", "cp1252")      # automatic detection; latin-1 only as an explicit override
 CHUNK = 200_000
-SLASH = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})")
-ISO = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})")
+# FULL-STRING patterns (anchored at both ends): trailing text such as 'PM' or garbage makes a value unrecognised.
+# They only decide the SHAPE; component ranges and calendar validity are checked separately in analyse_timestamps.
+_TIME = r"(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+SLASH = re.compile(rf"^(\d{{1,2}})/(\d{{1,2}})/(\d{{4}})\s+{_TIME}$")
+ISO = re.compile(rf"^(\d{{4}})-(\d{{2}})-(\d{{2}})[ T]{_TIME}$")
+_DIM = np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31])
 DEFAULT_SCHEDULE = Path(__file__).resolve().parents[1] / "configs" / "datasets" / "cic_ids2017_schedule.json"
 
 ORIGINAL_IP_HEADERS = {"source ip", "destination ip"}
@@ -136,15 +145,63 @@ def schedule_for_label(label: str, schedule: dict | None) -> list[dict]:
     return [a for a in schedule["attacks"] if label_matches(label, a["dataset_label_prefix"])]
 
 
-def parts(series: pd.Series) -> pd.DataFrame:
-    s = series.astype("string")
-    a = s.str.extract(SLASH).astype("float")
-    a.columns = ["t1", "t2", "year", "hour", "minute"]
-    b = s.str.extract(ISO).astype("float")
-    b.columns = ["year", "t1", "t2", "hour", "minute"]          # ISO is year-month-day
-    iso = b["year"].notna()
-    out = a.where(~iso, b)
-    out["iso"] = iso
+def _valid_date(y: np.ndarray, m: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """Real calendar dates, including leap years (divisible by 4, except centuries not divisible by 400)."""
+    leap = (y % 4 == 0) & ((y % 100 != 0) | (y % 400 == 0))
+    ok_m = (m >= 1) & (m <= 12)
+    dim = _DIM[np.clip(m, 1, 12).astype(int) - 1] + ((m == 2) & leap)
+    return ok_m & (d >= 1) & (d <= dim)
+
+
+def analyse_timestamps(series: pd.Series) -> pd.DataFrame:
+    """Validate every timestamp as a WHOLE string. One row per value, columns:
+
+    kind        blank | iso | slash | unrecognised   (shape only; unrecognised covers trailing garbage and AM/PM text)
+    hour/minute/second   parsed components (NaN for blank/unrecognised; second defaults to 0)
+    time_ok     0 <= hour <= 23, 0 <= minute <= 59, 0 <= second <= 59
+    date_dayfirst / date_monthfirst   slash dates: is the date a real calendar date read d/m/Y, read m/d/Y
+    date_ok     iso: real calendar date; slash: real in at least one reading (the ORDER is left open)
+    valid       time_ok and date_ok
+    reasons     hour_out_of_range, minute_out_of_range, second_out_of_range, invalid_calendar_date, unrecognised_format
+    Nothing here chooses between day-first and month-first.
+    """
+    s = series.astype("string").str.strip()
+    blank = s.isna() | (s == "")
+    iso_m, sl_m = s.str.extract(ISO), s.str.extract(SLASH)
+    is_iso, is_sl = iso_m[0].notna(), sl_m[0].notna()
+    kind = pd.Series(np.where(blank, "blank", np.where(is_iso, "iso", np.where(is_sl, "slash", "unrecognised"))), index=s.index)
+
+    def num(frame, i):
+        return pd.to_numeric(frame[i], errors="coerce").to_numpy(dtype="float64")
+
+    out = pd.DataFrame(index=s.index)
+    out["kind"] = kind
+    m = np.where(is_iso.to_numpy()[:, None], iso_m.to_numpy(), sl_m.to_numpy())
+    f = pd.DataFrame(m, index=s.index)
+    hour, minute = num(f, 3), num(f, 4)
+    second = np.nan_to_num(num(f, 5), nan=0.0)
+    shaped = (is_iso | is_sl).to_numpy()
+    time_ok = shaped & (hour >= 0) & (hour <= 23) & (minute >= 0) & (minute <= 59) & (second >= 0) & (second <= 59)
+    a, b, c = num(f, 0), num(f, 1), num(f, 2)
+    iso_arr = is_iso.to_numpy()
+    with np.errstate(invalid="ignore"):
+        iso_ok = _valid_date(np.nan_to_num(a), np.nan_to_num(b), np.nan_to_num(c))          # year, month, day
+        df_ok = _valid_date(np.nan_to_num(c), np.nan_to_num(b), np.nan_to_num(a))           # slash read d/m/Y: day=a, month=b
+        mf_ok = _valid_date(np.nan_to_num(c), np.nan_to_num(a), np.nan_to_num(b))           # slash read m/d/Y: month=a, day=b
+    out["hour"] = np.where(shaped, hour, np.nan)
+    out["minute"] = np.where(shaped, minute, np.nan)
+    out["second"] = np.where(shaped, second, np.nan)
+    out["time_ok"] = time_ok
+    out["date_dayfirst"] = (~iso_arr) & shaped & df_ok
+    out["date_monthfirst"] = (~iso_arr) & shaped & mf_ok
+    out["date_ok"] = shaped & np.where(iso_arr, iso_ok, df_ok | mf_ok)
+    out["valid"] = out["time_ok"] & out["date_ok"]
+    out["tok1"], out["tok2"] = np.where(shaped & ~iso_arr, a, np.nan), np.where(shaped & ~iso_arr, b, np.nan)
+    out["r_hour"] = shaped & ~((hour >= 0) & (hour <= 23))
+    out["r_minute"] = shaped & ~((minute >= 0) & (minute <= 59))
+    out["r_second"] = shaped & ~((second >= 0) & (second <= 59))
+    out["r_calendar"] = shaped & ~out["date_ok"].to_numpy()
+    out["r_format"] = (kind == "unrecognised").to_numpy()
     return out
 
 
@@ -232,7 +289,9 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
             "has_dst_ip": False, "missing_required": list(REQUIRED), "rows": 0, "parse_error": None,
             "count_error": None, "malformed_records": 0, "first_malformed_line": None, "records_not_returned_by_pandas": 0,
             "skipped_records": 0, "record_count_delta": 0, "reconciled": False, "first_timestamp_raw": None,
-            "last_timestamp_raw": None, "blank_timestamps": 0, "unparsable_timestamps": 0, "max_hour_token": -1,
+            "last_timestamp_raw": None, "blank_timestamps": 0, "invalid_timestamps": 0, "invalid_reasons": {},
+            "timestamp_shapes": {"iso": 0, "slash": 0, "unrecognised": 0}, "valid_timestamps": 0,
+            "slash_order_counts": {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}, "max_hour_token": -1,
             "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}}
     try:
         enc = encoding or detect_encoding(path)
@@ -260,10 +319,13 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
                  "missing_required": [k for k in REQUIRED if k not in canon]})
     ts_col = label_col = None
     first_raw = last_raw = None
-    labels: dict[str, dict] = defaultdict(lambda: {"n": 0, "hmin": 99, "hmax": -1})
+    labels: dict[str, dict] = defaultdict(lambda: {"n": 0, "hours": defaultdict(int)})
     date_tokens: dict[str, set] = {"t1": set(), "t2": set()}
-    iso_seen = slash_seen = False
-    max_hour, blank_ts, unparsable_ts = -1, 0, 0
+    shapes = {"iso": 0, "slash": 0, "unrecognised": 0}
+    reasons = {"hour_out_of_range": 0, "minute_out_of_range": 0, "second_out_of_range": 0,
+               "invalid_calendar_date": 0, "unrecognised_format": 0}
+    order = {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}
+    max_hour, blank_ts, invalid_ts, valid_ts = -1, 0, 0, 0
     try:
         reader = pd.read_csv(path, encoding=enc, chunksize=CHUNK, low_memory=False, skipinitialspace=True,
                              dtype={0: "string"}, on_bad_lines="error" if strict else "skip")
@@ -279,25 +341,38 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
                 first_raw = str(ts.iloc[0])
             if len(ts):
                 last_raw = str(ts.iloc[-1])
-            p = parts(ts)
-            missing = p["hour"].isna()
-            blank = ts.isna() | (ts.str.strip() == "")
+            an = analyse_timestamps(ts)
+            blank = an["kind"] == "blank"
+            bad = ~an["valid"] & ~blank
             blank_ts += int(blank.sum())
-            unparsable_ts += int((missing & ~blank).sum())
-            ok = ~missing
-            iso_seen |= bool(p.loc[ok, "iso"].any())
-            slash_seen |= bool((~p.loc[ok, "iso"]).any())
-            if ok.any():
-                max_hour = max(max_hour, int(p.loc[ok, "hour"].max()))
-                sl = ok & ~p["iso"]
-                date_tokens["t1"] |= set(p.loc[sl, "t1"].dropna().astype(int))
-                date_tokens["t2"] |= set(p.loc[sl, "t2"].dropna().astype(int))
+            invalid_ts += int(bad.sum())
+            valid_ts += int(an["valid"].sum())
+            for k in shapes:
+                shapes[k] += int((an["kind"] == k).sum())
+            reasons["hour_out_of_range"] += int((an["r_hour"] & bad).sum())
+            reasons["minute_out_of_range"] += int((an["r_minute"] & bad).sum())
+            reasons["second_out_of_range"] += int((an["r_second"] & bad).sum())
+            reasons["invalid_calendar_date"] += int((an["r_calendar"] & bad).sum())
+            reasons["unrecognised_format"] += int((an["r_format"] & bad).sum())
+            good = an["valid"]
+            if good.any():
+                max_hour = max(max_hour, int(an.loc[good, "hour"].max()))
+                sl = good & (an["kind"] == "slash")
+                df_only = sl & an["date_dayfirst"] & ~an["date_monthfirst"]
+                mf_only = sl & an["date_monthfirst"] & ~an["date_dayfirst"]
+                both = sl & an["date_dayfirst"] & an["date_monthfirst"]
+                order["dayfirst_only"] += int(df_only.sum())
+                order["monthfirst_only"] += int(mf_only.sum())
+                order["both"] += int(both.sum())
+                date_tokens["t1"] |= set(an.loc[both, "tok1"].astype(int))
+                date_tokens["t2"] |= set(an.loc[both, "tok2"].astype(int))
             lab = chunk[label_col].astype("string").str.strip()
-            for name, g in pd.DataFrame({"lab": lab, "h": p["hour"]}).groupby("lab", dropna=False):
+            frame = pd.DataFrame({"lab": lab, "h": an["hour"].where(good)})
+            for name, g in frame.groupby("lab", dropna=False):
                 d = labels[str(name)]
                 d["n"] += len(g)
-                if g["h"].notna().any():
-                    d["hmin"], d["hmax"] = min(d["hmin"], int(g["h"].min())), max(d["hmax"], int(g["h"].max()))
+                for h, cnt in g["h"].dropna().astype(int).value_counts().items():
+                    d["hours"][int(h)] += int(cnt)
     except pd.errors.ParserError as exc:
         info["parse_error"] = str(exc).splitlines()[0][:300]
         # Strict mode stops at the first malformed record. Pandas fails the whole chunk that contains it, so the
@@ -309,60 +384,129 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None) -
     # exact equality, nothing else counts: an over-count (parser produced MORE rows than logical records) fails too
     info["reconciled"] = delta == 0 and info["parse_error"] is None and info["count_error"] is None
     info.update({"first_timestamp_raw": first_raw, "last_timestamp_raw": last_raw, "blank_timestamps": blank_ts,
-                 "unparsable_timestamps": unparsable_ts, "max_hour_token": max_hour,
-                 "date_format": "mixed" if iso_seen and slash_seen else "iso" if iso_seen else "slash" if slash_seen else "unknown",
+                 "invalid_timestamps": invalid_ts, "invalid_reasons": {k: v for k, v in reasons.items() if v},
+                 "valid_timestamps": valid_ts, "timestamp_shapes": shapes, "slash_order_counts": order,
+                 "max_hour_token": max_hour,
+                 "date_format": ("mixed" if shapes["iso"] and shapes["slash"] else "iso" if shapes["iso"]
+                                 else "slash" if shapes["slash"] else "unknown"),
                  "first_date_tokens": sorted(date_tokens["t1"]), "second_date_tokens": sorted(date_tokens["t2"]),
-                 "labels": {k: {"n": v["n"], "hour_min": None if v["hmax"] < 0 else v["hmin"],
-                                "hour_max": None if v["hmax"] < 0 else v["hmax"]} for k, v in sorted(labels.items())}})
+                 "labels": {k: {"n": v["n"], "hours": {str(h): c for h, c in sorted(v["hours"].items())},
+                                "hour_min": min(v["hours"]) if v["hours"] else None,
+                                "hour_max": max(v["hours"]) if v["hours"] else None} for k, v in sorted(labels.items())}})
     info["release_evidence"] = classify_release(info)
     return info
 
 
-def date_order(files: list[dict]) -> tuple[str, str]:
-    slash = [f for f in files if f.get("date_format") in ("slash", "mixed")]
+def date_order(files: list[dict]) -> tuple[str, str, str | None]:
+    """(status, text, hint). Slash dates are never resolved by guesswork.
+
+    DAY_FIRST / MONTH_FIRST need HARD evidence: some value is a real calendar date in only one reading (e.g. 13/7/2017).
+    CONFLICT: hard evidence for both readings. AMBIGUOUS: every slash value is a real date in both readings; the
+    hint says what the weaker 'one field varies, the other is constant' pattern suggests, but a hint is not evidence
+    and is never used to open a gate; an explicit timestamp rule (a human decision) has to settle it."""
+    slash = [f for f in files if f["slash_order_counts"]["dayfirst_only"] + f["slash_order_counts"]["monthfirst_only"]
+             + f["slash_order_counts"]["both"] > 0]
     if not slash:
-        return ("NOT_APPLICABLE", "not applicable (ISO dates)") if any(f.get("date_format") == "iso" for f in files) \
-            else ("UNKNOWN", "unknown (no parsable dates)")
+        if any(f["timestamp_shapes"]["iso"] and f["valid_timestamps"] for f in files):
+            return "NOT_APPLICABLE", "not applicable (ISO dates)", None
+        return "UNKNOWN", "unknown (no valid slash-style dates)", None
+    df = sum(f["slash_order_counts"]["dayfirst_only"] for f in slash)
+    mf = sum(f["slash_order_counts"]["monthfirst_only"] for f in slash)
+    if df and mf:
+        return "CONFLICT", f"CONFLICT: {df} value(s) are real dates only day-first and {mf} only month-first", None
+    if df:
+        return "DAY_FIRST", f"DAY-first (d/m/Y): {df} value(s) are real calendar dates only when read day-first", None
+    if mf:
+        return "MONTH_FIRST", f"month-first (m/d/Y): {mf} value(s) are real calendar dates only when read month-first", None
     t1 = set().union(*[set(f["first_date_tokens"]) for f in slash])
     t2 = set().union(*[set(f["second_date_tokens"]) for f in slash])
-    if any(t > 12 for t in t1) and any(t > 12 for t in t2):
-        return "CONFLICT", "CONFLICT: a value above 12 appears in both date fields"
-    if any(t > 12 for t in t1):
-        return "DAY_FIRST", "DAY-first (d/m/Y): a first-field value above 12 exists; pandas' default would misread these"
-    if any(t > 12 for t in t2):
-        return "MONTH_FIRST", "month-first (m/d/Y): a second-field value above 12 exists"
+    hint = None
     if len(t1) > 1 and len(t2) == 1:
-        return "DAY_FIRST", ("DAY-first (d/m/Y) inferred: the first field varies across days "
-                             f"{sorted(t1)} while the second is constant {sorted(t2)} (assumes one capture month)")
-    if len(t2) > 1 and len(t1) == 1:
-        return "MONTH_FIRST", ("month-first (m/d/Y) inferred: the second field varies while the first is constant "
-                               "(assumes one capture month)")
-    return "AMBIGUOUS", "ambiguous: both date fields vary or neither does; needs files from more than one day"
+        hint = "DAY_FIRST"
+    elif len(t2) > 1 and len(t1) == 1:
+        hint = "MONTH_FIRST"
+    text = ("AMBIGUOUS: every slash date is a real date read either way (first field values "
+            f"{sorted(t1)}, second field values {sorted(t2)})")
+    if hint:
+        text += (f"; hint only: the {'first' if hint == 'DAY_FIRST' else 'second'} field varies across days while the other is "
+                 "constant, which suggests " + ("day-first" if hint == "DAY_FIRST" else "month-first") +
+                 " IF all files are from one month. That is not evidence; an explicit rule must decide")
+    return "AMBIGUOUS", text, hint
 
 
-def clock_status(files: list[dict], schedule: dict | None) -> tuple[str, str, list[str]]:
+def label_clock_evidence(hours: dict[str, int], entry: dict) -> dict:
+    """Hours of one afternoon-scheduled label against its own published window.
+    in_window: hour token inside the window. shifted_12h: hour + 12 falls inside it (a 12-hour clock without AM/PM).
+    other: neither (time zone offset, schedule inaccuracy, or something else)."""
+    lo, hi = int(_hours(entry["start"])), int(_hours(entry["end"]))
+    inside = shifted = other = 0
+    for h, c in hours.items():
+        h = int(h)
+        if lo <= h <= hi:
+            inside += c
+        elif lo <= h + 12 <= hi:
+            shifted += c
+        else:
+            other += c
+    if inside and shifted:
+        verdict_ = "MIXED"
+    elif shifted and not inside:
+        verdict_ = "SHIFTED_12H"
+    elif inside and not shifted and not other:
+        verdict_ = "IN_WINDOW"
+    elif inside:
+        verdict_ = "PARTIAL"                 # some rows inside, some elsewhere: neither confirms nor contradicts
+    elif other:
+        verdict_ = "OFFSET_OR_INACCURATE"
+    else:
+        verdict_ = "NO_DATA"
+    return {"window": f"{entry['start']}-{entry['end']}", "in_window": inside, "shifted_12h": shifted, "other": other, "verdict": verdict_}
+
+
+def clock_status(files: list[dict], schedule: dict | None) -> tuple[str, str, dict]:
+    """24H only with positive, uncontradicted evidence. Anything invalid, mixed or contradictory is not 24H.
+
+    Positive evidence = an afternoon-scheduled label (published start 13:00 or later, where a 12-hour clock would show a
+    different hour) whose rows all sit inside its OWN published window. Hours above 12 alone prove nothing: a file can
+    hold both representations. Evidence per label is returned for the report."""
+    invalid = sum(f["invalid_timestamps"] for f in files)
+    if invalid:
+        return "INVALID", f"INVALID: {invalid} timestamp(s) are not valid timestamps, so the clock cannot be assessed", {}
     mh = max((f.get("max_hour_token", -1) for f in files), default=-1)
-    afternoon = sorted({a["dataset_label_prefix"] for a in (schedule or {}).get("attacks", [])
-                        if _hours(a["start"]) >= AFTERNOON_FROM_HOUR})
-    seen: dict[str, tuple[int, int]] = {}   # afternoon label -> (hour_min, hour_max) over files
+    if mh < 0:
+        return "UNDETERMINED", "UNDETERMINED: no valid hour tokens", {}
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for f in files:
         for lab, d in f.get("labels", {}).items():
-            if d["hour_max"] is None or not any(label_matches(lab, p) for p in afternoon):
-                continue
-            lo, hi = seen.get(lab, (99, -1))
-            seen[lab] = (min(lo, d["hour_min"]), max(hi, d["hour_max"]))
-    low = sorted(lab for lab, (_, hi) in seen.items() if hi <= 12)
-    if mh < 0:
-        return "UNDETERMINED", "UNDETERMINED: no parsable hour tokens", []
-    if mh > 12 and low:
-        return "CONFLICT", f"CONFLICT: hour tokens above 12 exist but afternoon-scheduled labels {low} never exceed 12", low
-    if mh > 12:
-        return "24H", "24-hour clock (hour tokens above 12 exist)", []
-    if low:
-        return "12H_SUSPECTED", ("12-HOUR clock without AM/PM suspected: max hour token <= 12 and afternoon-scheduled labels "
-                                 f"{low} never exceed 12 (plausibility only: the schedule has no time zone)"), low
-    return "UNDETERMINED", ("UNDETERMINED: max hour token <= 12 but no afternoon-scheduled label is present, so a 12-hour "
-                            "clock cannot be told from a morning-only folder"), []
+            for h, c in d.get("hours", {}).items():
+                totals[lab][h] += c
+    ev = {}
+    for lab, hrs in totals.items():
+        entries = schedule_for_label(lab, schedule)
+        if len(entries) == 1 and _hours(entries[0]["start"]) >= AFTERNOON_FROM_HOUR:
+            ev[lab] = label_clock_evidence(hrs, entries[0])
+    kinds = {e["verdict"] for e in ev.values()}
+    mixed = sorted(k for k, e in ev.items() if e["verdict"] == "MIXED")
+    shifted = sorted(k for k, e in ev.items() if e["verdict"] == "SHIFTED_12H")
+    ok = sorted(k for k, e in ev.items() if e["verdict"] == "IN_WINDOW")
+    if mixed:
+        return "CONFLICT", (f"CONFLICT: label(s) {mixed} contain both rows inside their published afternoon window and rows "
+                            "12 hours earlier: mixed 12-hour and 24-hour representations"), ev
+    if shifted and ok:
+        return "CONFLICT", (f"CONFLICT: afternoon label(s) {ok} are inside their windows but {shifted} sit 12 hours earlier: "
+                            "contradictory clock evidence"), ev
+    if shifted:
+        return "12H_SUSPECTED", ("12-HOUR clock without AM/PM suspected: afternoon-scheduled label(s) "
+                                 f"{shifted} appear 12 hours before their published window (plausibility only: the schedule has "
+                                 "no time zone and its windows are approximate)"), ev
+    if ok and mh > 12:
+        return "24H", (f"24-hour clock supported: afternoon-scheduled label(s) {ok} lie inside their own published windows "
+                       "and nothing contradicts them (plausibility only, not proof)"), ev
+    if not kinds:
+        return "UNDETERMINED", ("UNDETERMINED: no afternoon-scheduled label is present, so a 12-hour clock cannot be told "
+                                "from a 24-hour one"), ev
+    return "UNDETERMINED", (f"UNDETERMINED: afternoon-scheduled label(s) {sorted(ev)} are not cleanly inside their windows "
+                            "(partial, offset or inaccurate) and show no 12-hour shift"), ev
 
 
 def verdict(files: list[dict], schedule: dict | None = None) -> dict:
@@ -380,7 +524,7 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
         release, why = "CORRECTED", "all files show only corrected-release signals"
     else:
         release, why = "UNKNOWN", "no files"
-    order_status, order_text = date_order(files)
+    order_status, order_text, order_hint = date_order(files)
     clk_status, clk_text, clk_labels = clock_status(files, schedule)
     problems = []
     if release not in ("ORIGINAL", "CORRECTED"):
@@ -407,16 +551,23 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
             problems.append(f"{f['file']}: parser produced {-f['record_count_delta']} FEWER row(s) than the independent record count, unexplained by over-long records")
         if f["count_error"]:
             problems.append(f"{f['file']}: independent record count failed ({f['count_error']})")
-        if f["unparsable_timestamps"]:
-            problems.append(f"{f['file']}: {f['unparsable_timestamps']} non-blank timestamp(s) match neither known format")
+        if f["invalid_timestamps"]:
+            problems.append(f"{f['file']}: {f['invalid_timestamps']} invalid timestamp(s) {f['invalid_reasons']} "
+                            "(a value counts once, whole string validated)")
+        if f["blank_timestamps"]:
+            problems.append(f"{f['file']}: {f['blank_timestamps']} blank timestamp(s); default allowed row loss is zero")
+        if f["valid_timestamps"] == 0 and f["rows"] and not f["missing_required"]:
+            problems.append(f"{f['file']}: no valid timestamp in any row")
     open_questions = []
     if order_status in ("AMBIGUOUS", "CONFLICT", "UNKNOWN"):
         open_questions.append(f"date order {order_status}")
-    if clk_status in ("UNDETERMINED", "CONFLICT", "12H_SUSPECTED"):
+    if clk_status != "24H":
         open_questions.append(f"clock {clk_status}")
     return {"release": release, "release_reason": why, "per_file_release": per_file,
-            "date_order_status": order_status, "date_order": order_text,
-            "clock_status": clk_status, "clock": clk_text, "clock_evidence_labels": clk_labels,
+            "date_order_status": order_status, "date_order": order_text, "date_order_hint": order_hint,
+            "clock_status": clk_status, "clock": clk_text, "clock_evidence_by_label": clk_labels,
+            "invalid_timestamps_total": sum(f["invalid_timestamps"] for f in files),
+            "blank_timestamps_total": sum(f["blank_timestamps"] for f in files),
             "max_hour_token_overall": max((f.get("max_hour_token", -1) for f in files), default=-1),
             "release_basis": "inferred signature (header style, Attempted Category, date style); not verified against downloaded files or provenance",
             "header_normalizer": NORMALIZER,
@@ -467,8 +618,9 @@ def main(argv=None) -> int:
         print(f"    header: ip_style={f['ip_header_style']}, attempted_category={f['has_attempted_category']}, "
               f"flow_id={f['has_flow_id']}, missing_required={f['missing_required'] or 'none'}, "
               f"dup_headers={f['duplicate_header_names'] or 'none'}")
-        print(f"    dates: format={f['date_format']}, max_hour={f['max_hour_token']}, first_ts={f['first_timestamp_raw']!r}, "
-              f"blank_ts={f['blank_timestamps']}, unparsable_ts={f['unparsable_timestamps']}")
+        print(f"    dates: format={f['date_format']}, valid={f['valid_timestamps']:,}, max_hour={f['max_hour_token']}, "
+              f"first_ts={f['first_timestamp_raw']!r}, blank={f['blank_timestamps']}, invalid={f['invalid_timestamps']} {f['invalid_reasons']}, "
+              f"slash_order={f['slash_order_counts']}")
         print(f"    integrity: records={f['records_total']:,} parsed={f['rows']:,} delta={f['record_count_delta']:+d} reconciled={f['reconciled']}, "
               f"overlong={f['malformed_records']} (first line {f['first_malformed_line']}), short={f['short_records']}, "
               f"not_returned_by_pandas={f['records_not_returned_by_pandas']}, blank_lines={f['blank_lines']}, parse_error={f['parse_error'] or 'none'}")

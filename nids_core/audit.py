@@ -108,6 +108,12 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     warnings = []
     if missing_any:
         warnings.append(f"GATE FAIL: required columns missing in some files: {missing_any}")
+    unparsed = sum(file.get("timestamp_unparsed", 0) for file in files.values())
+    if unparsed:
+        warnings.append(
+            f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not parseable. This is a gate, not a statistic: "
+            "run scripts/inspect_cic_release.py for the reasons; the loader must not drop these rows silently."
+        )
     if state["unmapped"]:
         warnings.append(f"Unmapped labels (review dataset profile): {sorted(state['unmapped'])}")
     if 0 < len(all_attacker_ips) < 10:
@@ -141,6 +147,8 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     return {
         "dataset_id": cfg.get("dataset", {}).get("id", "cic_ids2017"),
         "gate_columns_ok": not missing_any,
+        "gate_timestamps_ok": unparsed == 0,
+        "timestamp_unparsed_total": unparsed,
         "total_rows": state["rows"],
         "label_counts": dict(state["labels"].most_common()),
         "attackers_by_family": attackers,
@@ -155,7 +163,7 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
 def format_report(report: dict) -> str:
     out = [
         f"Dataset: {report.get('dataset_id', 'unknown')}",
-        f"GATE columns ok: {report['gate_columns_ok']}   rows: {report['total_rows']:,}",
+        f"GATE columns ok: {report['gate_columns_ok']}   GATE timestamps ok: {report['gate_timestamps_ok']}   rows: {report['total_rows']:,}",
         "",
         "Labels:",
     ]
@@ -195,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     Path(args.out).mkdir(parents=True, exist_ok=True)
     (Path(args.out) / "audit.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(format_report(report))
-    return 0 if report["gate_columns_ok"] else 1
+    return 0 if report["gate_columns_ok"] and report["gate_timestamps_ok"] else 1
 
 
 if __name__ == "__main__":

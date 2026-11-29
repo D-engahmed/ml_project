@@ -82,8 +82,9 @@ def test_original_release_with_per_file_evidence(original_style):
 
 def test_date_order_and_12h_clock_suspected(original_style):
     v = run(original_style)
-    assert v["date_order_status"] == "DAY_FIRST" and "DAY-first" in v["date_order"]
-    assert v["clock_status"] == "12H_SUSPECTED" and v["clock_evidence_labels"] == ["DDoS"]
+    # days 6 and 7 with month 7: both readings are real dates, so the ORDER stays open; only a hint is given
+    assert v["date_order_status"] == "AMBIGUOUS" and v["date_order_hint"] == "DAY_FIRST" and "hint only" in v["date_order"]
+    assert v["clock_status"] == "12H_SUSPECTED" and v["clock_evidence_by_label"]["DDoS"]["verdict"] == "SHIFTED_12H"
     assert v["max_hour_token_overall"] == 10
 
 
@@ -130,12 +131,30 @@ def test_clock_undetermined_without_afternoon_evidence(tmp_path):
 
 def test_date_order_ambiguous_from_one_day(tmp_path):
     write(tmp_path / "Mon.csv", ["a,10.0.0.1,5,10.0.0.2,80,3/7/2017 9:15,1,1,1,BENIGN"])
-    assert run(tmp_path)["date_order_status"] == "AMBIGUOUS"
+    v = run(tmp_path)
+    assert v["date_order_status"] == "AMBIGUOUS" and v["date_order_hint"] is None
 
 
-def test_date_order_hard_evidence_day_above_12(tmp_path):
-    write(tmp_path / "Mon.csv", ["a,10.0.0.1,5,10.0.0.2,80,13/7/2017 9:15,1,1,1,BENIGN"])
-    assert run(tmp_path)["date_order_status"] == "DAY_FIRST"
+def test_slash_order_is_never_silently_chosen(tmp_path):
+    rows = [f"a{i},10.0.0.1,5,10.0.0.2,80,{d}/7/2017 9:15,1,1,1,BENIGN" for i, d in enumerate([3, 4, 5, 6, 7])]
+    write(tmp_path / "Week.csv", rows)
+    v = run(tmp_path)
+    assert v["date_order_status"] == "AMBIGUOUS"            # first field varies, second constant: only a HINT
+    assert v["date_order_hint"] == "DAY_FIRST" and "not evidence" in v["date_order"]
+    assert mod.inspect_file(tmp_path / "Week.csv")["slash_order_counts"] == {"dayfirst_only": 0, "monthfirst_only": 0, "both": 5}
+
+
+@pytest.mark.parametrize("ts,status", [("13/7/2017 9:15", "DAY_FIRST"), ("7/13/2017 9:15", "MONTH_FIRST"),
+                                       ("29/2/2016 9:15", "DAY_FIRST"), ("2/29/2016 9:15", "MONTH_FIRST")])
+def test_date_order_hard_evidence_needs_a_value_that_is_real_in_one_reading_only(tmp_path, ts, status):
+    write(tmp_path / "Mon.csv", [f"a,10.0.0.1,5,10.0.0.2,80,{ts},1,1,1,BENIGN"])
+    assert run(tmp_path)["date_order_status"] == status
+
+
+def test_hard_evidence_for_both_readings_is_a_conflict(tmp_path):
+    write(tmp_path / "Mon.csv", ["a,10.0.0.1,5,10.0.0.2,80,13/7/2017 9:15,1,1,1,BENIGN",
+                                 "b,10.0.0.1,5,10.0.0.2,80,7/13/2017 9:15,1,1,1,BENIGN"])
+    assert run(tmp_path)["date_order_status"] == "CONFLICT"
 
 
 # ---- malformed records, exact reconciliation, blanks ------------------------------------------------
@@ -221,13 +240,14 @@ def test_short_records_are_reported_not_ignored(tmp_path):
     assert f["short_records"] == 1 and f["reconciled"]            # padded by pandas, so counts agree; reported separately
 
 
-def test_blank_and_unparsable_timestamps_are_separated(tmp_path):
+def test_blank_and_invalid_timestamps_are_separated_and_both_block(tmp_path):
     write(tmp_path / "t.csv", ["a,10.0.0.1,5,10.0.0.2,80,6/7/2017 9:15,1,1,1,BENIGN",
                                "b,10.0.0.1,5,10.0.0.2,80,,1,1,1,BENIGN",
                                "c,10.0.0.1,5,10.0.0.2,80,garbage,1,1,1,BENIGN"])
     f = mod.inspect_file(tmp_path / "t.csv")
-    assert f["blank_timestamps"] == 1 and f["unparsable_timestamps"] == 1
-    assert not run(tmp_path)["clean"]
+    assert f["blank_timestamps"] == 1 and f["invalid_timestamps"] == 1 and f["invalid_reasons"] == {"unrecognised_format": 1}
+    v = run(tmp_path)
+    assert not v["clean"] and any("blank timestamp" in p for p in v["problems"]) and any("invalid timestamp" in p for p in v["problems"])
 
 
 # ---- adapter contract parity -----------------------------------------------------------------------
@@ -338,3 +358,134 @@ def test_cli_end_to_end_writes_json(original_style, tmp_path):
     assert mod.main([str(original_style), "--out", str(out)]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["verdict"]["release"] == "ORIGINAL" and data["files"][0]["release_evidence"]
+
+
+# ---- whole-string timestamp validation (real inspector, real files) ------------------------------------------
+def iso_folder(tmp_path, rows):
+    write(tmp_path / "iso.csv", [f"f{i},10.0.0.1,5,10.0.0.2,80,{ts},1,1,{lab},-1" for i, (ts, lab) in enumerate(rows)],
+          HEAD_CORR, "utf-8")
+    return tmp_path
+
+
+GOOD_ROW = ("2017-07-07 15:56:00", "DDoS")
+
+
+@pytest.mark.parametrize("ts,reasons", [
+    ("2017-07-07 99:99", {"hour_out_of_range", "minute_out_of_range"}),
+    ("2017-07-07 15:99", {"minute_out_of_range"}),
+    ("2017-07-07 15:56:99", {"second_out_of_range"}),
+    ("2017-07-07 24:00", {"hour_out_of_range"}),
+    ("2017-02-30 15:56", {"invalid_calendar_date"}),
+    ("2017-02-29 15:56", {"invalid_calendar_date"}),          # 2017 is not a leap year
+    ("2100-02-29 15:56", {"invalid_calendar_date"}),          # century not divisible by 400
+    ("2017-13-01 15:56", {"invalid_calendar_date"}),
+    ("2017-00-10 15:56", {"invalid_calendar_date"}),
+    ("31/4/2017 9:15", {"invalid_calendar_date"}),            # April has 30 days, and 31 is not a month
+    ("32/1/2017 9:15", {"invalid_calendar_date"}),
+    ("0/7/2017 9:15", {"invalid_calendar_date"}),
+    ("29/2/2017 9:15", {"invalid_calendar_date"}),            # invalid in BOTH readings
+    ("6/7/2017 24:00", {"hour_out_of_range"}),
+    ("6/7/2017 9:60", {"minute_out_of_range"}),
+    ("2017-07-07 15:56:00 PM", {"unrecognised_format"}),      # trailing text after a valid timestamp
+    ("2017-07-07 15:56:00abc", {"unrecognised_format"}),
+    ("2017-07-07 15:56:00Z", {"unrecognised_format"}),
+    ("6/7/2017 9:15 junk", {"unrecognised_format"}),
+    ("6/7/2017 9:15abc", {"unrecognised_format"}),
+    ("x 2017-07-07 15:56:00", {"unrecognised_format"}),
+])
+def test_invalid_timestamps_are_rejected_by_the_real_inspector(tmp_path, ts, reasons):
+    if "/" in ts:
+        write(tmp_path / "f.csv", [f"a,10.0.0.1,5,10.0.0.2,80,{ts},1,1,1,BENIGN"])
+    else:
+        iso_folder(tmp_path, [GOOD_ROW, (ts, "DDoS")])
+    f = mod.inspect_file(next(tmp_path.glob("*.csv")))
+    assert f["invalid_timestamps"] == 1 and set(f["invalid_reasons"]) == reasons
+    v = run(tmp_path)
+    assert not v["clean"] and v["invalid_timestamps_total"] == 1
+    assert v["clock_status"] == "INVALID" and v["clock_status"] != "24H"          # ISO or slash: invalid is never 24H
+    assert any("invalid timestamp" in p for p in v["problems"])
+    assert mod.main([str(tmp_path)]) == 3
+
+
+@pytest.mark.parametrize("ts", ["2016-02-29 15:56", "2000-02-29 15:56", "2017-07-07 15:56:59", "2017-07-07T15:56:00",
+                                "2017-07-07 00:00", "2017-07-07 23:59:59.250"])
+def test_valid_iso_timestamps_incl_leap_days_are_accepted(tmp_path, ts):
+    iso_folder(tmp_path, [(ts, "DDoS")])
+    f = mod.inspect_file(tmp_path / "iso.csv")
+    assert f["invalid_timestamps"] == 0 and f["valid_timestamps"] == 1
+
+
+def test_invalid_timestamp_does_not_hide_behind_valid_rows(tmp_path):
+    iso_folder(tmp_path, [GOOD_ROW] * 50 + [("2017-07-07 15:99", "DDoS")])
+    f = mod.inspect_file(tmp_path / "iso.csv")
+    assert f["valid_timestamps"] == 50 and f["invalid_timestamps"] == 1
+
+
+def test_iso_dates_do_not_bypass_clock_validation(tmp_path):
+    iso_folder(tmp_path, [GOOD_ROW, ("2017-07-07 15:56:99", "DDoS")])
+    assert run(tmp_path)["clock_status"] == "INVALID"
+
+
+# ---- clock classification ---------------------------------------------------------------------------------------
+def test_iso_clock_24h_needs_positive_afternoon_evidence(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS"), ("2017-07-07 09:00:00", "BENIGN")])
+    v = run(tmp_path)
+    assert v["clock_status"] == "24H" and v["clock_evidence_by_label"]["DDoS"]["verdict"] == "IN_WINDOW" and v["clean"]
+
+
+def test_iso_clock_12h_suspected_blocks(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 03:56:00", "DDoS"), ("2017-07-07 04:10:00", "DDoS"), ("2017-07-07 09:00:00", "BENIGN")])
+    v = run(tmp_path)
+    assert v["clock_status"] == "12H_SUSPECTED" and v["clock_status"] != "24H"
+
+
+def test_iso_clock_undetermined_blocks(tmp_path):
+    iso_folder(tmp_path, [("2017-07-04 09:30:00", "FTP-Patator"), ("2017-07-04 10:00:00", "BENIGN")])
+    assert run(tmp_path)["clock_status"] == "UNDETERMINED"
+
+
+def test_hours_above_12_alone_do_not_prove_a_24h_clock(tmp_path):
+    """Benign traffic at 14:00 says nothing about whether attack rows were stored 12-hour: no afternoon label to test."""
+    iso_folder(tmp_path, [("2017-07-07 14:00:00", "BENIGN"), ("2017-07-07 09:00:00", "BENIGN")])
+    v = run(tmp_path)
+    assert v["max_hour_token_overall"] == 14 and v["clock_status"] == "UNDETERMINED"
+
+
+def test_mixed_low_and_high_hours_within_one_label_is_a_conflict(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 03:58:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS")])
+    v = run(tmp_path)
+    assert v["max_hour_token_overall"] == 16                                      # the old max-hour rule would have said 24H
+    assert v["clock_status"] == "CONFLICT" and v["clock_evidence_by_label"]["DDoS"]["verdict"] == "MIXED"
+    assert "mixed 12-hour and 24-hour" in v["clock"]
+
+
+def test_contradictory_labels_are_a_conflict_not_24h(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-05 03:20:00", "Heartbleed")])
+    v = run(tmp_path)
+    assert v["clock_status"] == "CONFLICT" and "contradictory" in v["clock"]
+
+
+def test_afternoon_label_outside_its_window_without_a_12h_shift_is_undetermined_not_24h(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 18:56:00", "DDoS"), ("2017-07-07 19:05:00", "DDoS")])        # e.g. a time zone offset
+    v = run(tmp_path)
+    assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "OFFSET_OR_INACCURATE" and v["clock_status"] == "UNDETERMINED"
+
+
+def test_partial_label_evidence_never_confirms_24h(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 19:05:00", "DDoS")])
+    v = run(tmp_path)
+    assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "PARTIAL" and v["clock_status"] == "UNDETERMINED"
+
+
+def test_label_clock_evidence_unit():
+    e = {"start": "15:56", "end": "16:16"}
+    assert mod.label_clock_evidence({"15": 3, "16": 2}, e)["verdict"] == "IN_WINDOW"
+    assert mod.label_clock_evidence({"3": 3, "4": 2}, e)["verdict"] == "SHIFTED_12H"
+    assert mod.label_clock_evidence({"3": 3, "15": 2}, e)["verdict"] == "MIXED"
+    assert mod.label_clock_evidence({}, e)["verdict"] == "NO_DATA"
+
+
+def test_clock_without_a_schedule_is_undetermined(tmp_path):
+    iso_folder(tmp_path, [GOOD_ROW])
+    v = mod.verdict([mod.inspect_file(tmp_path / "iso.csv")], None)
+    assert v["clock_status"] == "UNDETERMINED"

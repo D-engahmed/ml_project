@@ -200,3 +200,31 @@ def test_only_a_24h_clock_with_a_clean_verdict_passes():
     assert time_gate_problems(_verdict("24H", "AMBIGUOUS"), OPEN)            # date order is judged separately
     assert time_gate_problems(_verdict("24H", problems=["release verdict is MIXED"]), OPEN) == ["release verdict is MIXED"]
     assert time_gate_problems(_verdict("24H"), GateResult(False, ["no rule"])) == ["no rule"]
+
+
+def _v(order, **kw):
+    v = _verdict("24H", order)
+    v.update(kw)
+    return v
+
+
+def test_invalid_timestamps_always_block_even_if_the_verdict_has_no_problem_text():
+    problems = time_gate_problems(_v("NOT_APPLICABLE", invalid_timestamps_total=3), OPEN)
+    assert any("3 invalid timestamp" in p for p in problems)
+    assert time_gate_problems(_verdict("INVALID"), OPEN)                      # an INVALID clock blocks
+
+
+def test_ambiguous_slash_order_blocks_unless_a_proven_rule_settles_it():
+    rule = TimestampRule(dayfirst=True, clock="24h")
+    assert time_gate_problems(_v("AMBIGUOUS"), OPEN)
+    assert time_gate_problems(_v("AMBIGUOUS"), GateResult(False, [], rule)) != []         # rule not proven: still blocked
+    assert time_gate_problems(_v("AMBIGUOUS"), GateResult(True, [], rule)) == []           # explicit and proven decision
+    assert time_gate_problems(_v("CONFLICT"), GateResult(True, [], rule))                  # conflict always blocks
+    assert time_gate_problems(_v("UNKNOWN"), GateResult(True, [], rule))
+
+
+def test_rule_that_contradicts_hard_evidence_blocks():
+    wrong = GateResult(True, [], TimestampRule(dayfirst=False, clock="24h"))
+    right = GateResult(True, [], TimestampRule(dayfirst=True, clock="24h"))
+    assert any("hard evidence" in p for p in time_gate_problems(_v("DAY_FIRST"), wrong))
+    assert time_gate_problems(_v("DAY_FIRST"), right) == []

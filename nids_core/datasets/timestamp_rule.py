@@ -119,16 +119,28 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
 def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
 
-    The clock is judged on its own: ISO dates make day/month order irrelevant but say nothing about whether hour
-    values are on a 24-hour clock, so a 12H_SUSPECTED or UNDETERMINED clock blocks ISO files too. Only a 24H clock
-    passes without a separately justified exception.
+    * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block; they are never
+      informational.
+    * The clock is judged on its own: ISO dates make day/month order irrelevant but say nothing about whether hour
+      values are on a 24-hour clock, so 12H_SUSPECTED, UNDETERMINED, CONFLICT and INVALID block ISO files too.
+      Only a 24H clock passes without a separately justified exception.
+    * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it (a recorded decision, not a guess);
+      CONFLICT and UNKNOWN always block; hard evidence that contradicts the rule blocks.
     """
-    problems = list(verdict.get("problems", []))             # release not clean, columns, malformed rows, bad timestamps
+    problems = list(verdict.get("problems", []))             # release not clean, columns, malformed rows, invalid timestamps
     problems += gate.reasons                                 # no valid rule, or the loader does not apply it
+    invalid = verdict.get("invalid_timestamps_total", 0)
+    if invalid and not any("invalid timestamp" in p for p in problems):
+        problems.append(f"{invalid} invalid timestamp(s)")
     clock = verdict.get("clock_status")
     if clock != "24H":
         problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
     order = verdict.get("date_order_status")
-    if order in ("AMBIGUOUS", "CONFLICT", "UNKNOWN"):
+    rule = gate.rule if gate.is_open else None
+    if order == "AMBIGUOUS" and rule is None:
+        problems.append(f"date order is AMBIGUOUS and no proven explicit rule settles it: {verdict.get('date_order', 'no detail')}")
+    elif order in ("CONFLICT", "UNKNOWN"):
         problems.append(f"date order is {order}: {verdict.get('date_order', 'no detail')}")
+    elif order in ("DAY_FIRST", "MONTH_FIRST") and rule is not None and rule.dayfirst != (order == "DAY_FIRST"):
+        problems.append(f"the timestamp rule says dayfirst={rule.dayfirst} but the files hold hard evidence for {order}")
     return problems
