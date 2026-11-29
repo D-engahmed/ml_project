@@ -38,4 +38,30 @@ def test_real_mode_gate_stops_on_original_release_formats(tmp_path, monkeypatch)
     client = nbclient.NotebookClient(nb, timeout=300, kernel_name="python3", resources={"metadata": {"path": str(NB.parent)}})
     with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
         client.execute()
-    assert "TIME / FORMAT GATE FAILED" in str(exc.value)
+    msg = str(exc.value)
+    assert "TIME / FORMAT GATE FAILED" in msg
+    assert "apply_timestamp_rule" in msg or "explicit timestamp rule" in msg      # the rule/loader reason, not just a flag
+    assert "clock is" in msg                                                      # 12H/undetermined clock reported
+
+
+def test_real_mode_with_no_csv_in_raw_dir_refuses_instead_of_falling_back(tmp_path, monkeypatch):
+    nbclient = pytest.importorskip("nbclient")
+    monkeypatch.setenv("SENTINELX_MODE", "real")
+    monkeypatch.setenv("SENTINELX_RAW_DIR", str(tmp_path))                          # empty folder
+    nb = nbformat.read(NB, as_version=4)
+    client = nbclient.NotebookClient(nb, timeout=120, kernel_name="python3", resources={"metadata": {"path": str(NB.parent)}})
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "no CSV files" in str(exc.value)
+
+
+def test_real_mode_gate_stops_on_unknown_release(tmp_path, monkeypatch):
+    nbclient = pytest.importorskip("nbclient")
+    (tmp_path / "ml.csv").write_text("Destination Port, Flow Duration, Label\n80,10,BENIGN\n443,12,DDoS\n", encoding="utf-8")
+    monkeypatch.setenv("SENTINELX_MODE", "real")
+    monkeypatch.setenv("SENTINELX_RAW_DIR", str(tmp_path))
+    nb = nbformat.read(NB, as_version=4)
+    client = nbclient.NotebookClient(nb, timeout=120, kernel_name="python3", resources={"metadata": {"path": str(NB.parent)}})
+    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
+        client.execute()
+    assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "UNKNOWN" in str(exc.value)

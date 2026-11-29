@@ -18,19 +18,17 @@ FAMILY_COLOR = {"BENIGN": "#9AA0A6", "DoS": "#D55E00", "DDoS": "#E69F00", "PortS
                 "BruteForce": "#CC79A7", "WebAttack": "#009E73", "Botnet": "#56B4E9", "Infiltration": "#F0E442",
                 "Heartbleed": "#000000", "OtherAttack": "#7F3C8D"}
 
-# Published CIC-IDS2017 attack windows, 24-hour clock, from https://www.unb.ca/cic/datasets/ids-2017.html
-# (read 2026-11-28). The page names no time zone, so compare SHAPES: a constant offset suggests a time
-# zone, a 12-hour jump on afternoon families suggests a 12-hour clock without AM/PM.
-PUBLISHED_SCHEDULE = {
-    "BruteForce": [(9 + 20 / 60, 10 + 20 / 60), (14.0, 15.0)],
-    "DoS": [(9 + 47 / 60, 11 + 23 / 60)],
-    "Heartbleed": [(15 + 12 / 60, 15 + 32 / 60)],
-    "WebAttack": [(9 + 20 / 60, 10 + 42 / 60)],
-    "Infiltration": [(14 + 19 / 60, 15 + 45 / 60)],
-    "Botnet": [(10 + 2 / 60, 11 + 2 / 60)],
-    "PortScan": [(13 + 55 / 60, 15 + 29 / 60)],
-    "DDoS": [(15 + 56 / 60, 16 + 20 / 60)],
-}
+_DEFAULT = object()
+
+
+def published_windows(dataset_id: str = "cic_ids2017") -> dict[str, list[tuple[float, float]]]:
+    """Published attack windows by family (hours, 24-hour clock) from the ONE schedule file
+    configs/datasets/<id>_schedule.json, mapped to families with the dataset profile's own label rules.
+    Plausibility reference only: the source states no time zone and mixes AM/PM notation."""
+    from .datasets import load_dataset_config
+    from .datasets.schedule import load_schedule, windows_by_family
+    cfg = load_dataset_config(dataset_id)
+    return windows_by_family(load_schedule(dataset_id), cfg["labels"]["families"])
 
 
 def _plt():
@@ -111,13 +109,16 @@ def timeline(flows: pd.DataFrame, benign: str = "BENIGN"):
     return fig, ep
 
 
-def hour_of_day(flows: pd.DataFrame, schedule: dict | None = PUBLISHED_SCHEDULE, benign: str = "BENIGN"):
+def hour_of_day(flows: pd.DataFrame, schedule: dict | None = _DEFAULT, benign: str = "BENIGN"):
     """Clock sanity check. Bars: share of each family's flows by hour. Shaded: published attack window.
 
-    Read it as: do the observed hours sit on the shaded hours? A constant shift = time zone.
+    Plausibility only: the source names no time zone and mixes AM/PM notation, so agreement is not proof that
+    timestamps were parsed correctly. Read it as: do the observed hours sit on the shaded hours? A constant shift = time zone.
     Afternoon families sitting 12 hours EARLY (e.g. DDoS at 3-4 instead of 15-16) = 12-hour clock without AM/PM.
     """
     plt, _ = _plt()
+    if schedule is _DEFAULT:
+        schedule = published_windows()
     atk = flows.loc[flows["family"] != benign]
     fams = _families(atk["family"])
     n = max(len(fams), 1)
@@ -138,7 +139,7 @@ def hour_of_day(flows: pd.DataFrame, schedule: dict | None = PUBLISHED_SCHEDULE,
         ax.set_xlim(0, 24)
         ax.set_xticks(range(0, 25, 3))
         ax.set_xlabel("hour of day (as stored in the file)")
-    fig.suptitle("Clock sanity check" + (" (grey = published attack window)" if schedule else " (no schedule overlay)"), y=1.0)
+    fig.suptitle("Clock sanity check" + (" (grey = published window, plausibility only)" if schedule else " (no schedule overlay)"), y=1.0)
     fig.tight_layout()
     return fig
 
@@ -195,25 +196,71 @@ def _signed_log_frame(df: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     return pd.DataFrame(signed_log1p(x), columns=feats, index=df.index)
 
 
-def rank_features_by_separation(flows: pd.DataFrame, feats: list[str], max_rows: int = 60_000) -> pd.DataFrame:
-    """eta-squared on signed-log values: the share of a feature's variance explained by the family label (0..1).
-    A univariate screen only. It misses interactions and says nothing about causation."""
-    s = _sample(flows, max_rows)
-    z = _signed_log_frame(s, feats)
-    fam = s["family"].to_numpy()
-    out = []
+LOW_N = 30   # a class with fewer finite values than this is still used, but flagged
+
+
+def family_sample_table(flows: pd.DataFrame, min_n: int = LOW_N) -> pd.DataFrame:
+    """Row count per family, including benign and every rare family. Nothing is hidden or dropped."""
+    vc = flows["family"].value_counts()
+    t = vc.rename("flows").to_frame()
+    t["share_percent"] = (100 * t["flows"] / max(len(flows), 1)).round(4)
+    t["low_n"] = t["flows"] < min_n
+    order = _families(pd.Series(t.index))
+    return t.loc[order]
+
+
+def _class_moments(values: np.ndarray, groups: np.ndarray) -> pd.DataFrame:
+    """Exact per-class count, mean and population variance of the finite values."""
+    ok = np.isfinite(values)
+    g = pd.Series(values[ok]).groupby(groups[ok], observed=True)
+    out = pd.DataFrame({"n": g.size(), "mean": g.mean(), "var": g.var(ddof=0)})
+    return out[out["n"] > 0]
+
+
+def separation_stats(m: pd.DataFrame) -> tuple[float, float]:
+    """(eta2_natural, eta2_balanced) from per-class moments n_k, mean_k, var_k (population variance).
+
+    Natural, class weights w_k = n_k / N (the observed distribution):
+        eta2_natural = sum_k n_k (m_k - m)^2 / sum_k [ n_k (m_k - m)^2 + n_k v_k ],   m = sum_k w_k m_k.
+    Balanced, EQUAL class weights w_k = 1 / K over all K classes present (benign counts as one class):
+        B = (1/K) sum_k (m_k - mbar)^2,  W = (1/K) sum_k v_k,  mbar = (1/K) sum_k m_k,
+        eta2_balanced = B / (B + W).
+    This is the variance decomposition (law of total variance) of the mixture in which every class is equally
+    likely, so B, W >= 0 gives 0 <= eta2_balanced <= 1. A constant feature has B = W = 0 and is reported as 0.
+    A class with one value contributes v_k = 0: it still counts as a class (see the low_n flags).
+    """
+    if len(m) == 0:
+        return 0.0, 0.0
+    n, mu, var = m["n"].to_numpy(float), m["mean"].to_numpy(float), m["var"].to_numpy(float)
+    grand = (n * mu).sum() / n.sum()
+    ssb, ssw = (n * (mu - grand) ** 2).sum(), (n * var).sum()
+    nat = 0.0 if (ssb + ssw) <= 1e-12 * n.sum() else float(np.clip(ssb / (ssb + ssw), 0.0, 1.0))
+    b = ((mu - mu.mean()) ** 2).mean()
+    w = var.mean()
+    bal = 0.0 if (b + w) <= 1e-12 else float(np.clip(b / (b + w), 0.0, 1.0))
+    return nat, bal
+
+
+def rank_features_by_separation(flows: pd.DataFrame, feats: list[str], min_n: int = LOW_N) -> pd.DataFrame:
+    """Per-feature separation of the families on signed-log values, computed EXACTLY on every row (no sampling).
+
+    eta2_natural   conventional eta-squared under the observed class mix; a rare family barely moves it.
+    eta2_balanced  eta-squared under EQUAL class weights (definition in separation_stats); it exposes features that
+                   separate a rare family. It is a diagnostic ranking, not proof of generalisation or predictive power.
+    min_class_n    smallest per-family count of finite values for that feature; low_n_families lists families below min_n.
+    """
+    fam = flows["family"].to_numpy()
+    rows = []
     for f in feats:
-        v = z[f].to_numpy()
-        ok = np.isfinite(v)
-        v, g = v[ok], fam[ok]
-        tot = ((v - v.mean()) ** 2).sum() if len(v) else 0.0
-        if tot <= 1e-9 * max(len(v), 1):        # constant up to float noise: nothing to explain
-            out.append((f, 0.0))
-            continue
-        means = pd.Series(v).groupby(g).agg(["mean", "size"])
-        between = (means["size"] * (means["mean"] - v.mean()) ** 2).sum()
-        out.append((f, float(np.clip(between / tot, 0.0, 1.0))))
-    return pd.DataFrame(out, columns=["feature", "eta_squared"]).sort_values("eta_squared", ascending=False).reset_index(drop=True)
+        z = _signed_log_frame(flows, [f])[f].to_numpy()
+        m = _class_moments(z, fam)
+        nat, bal = separation_stats(m)
+        low = sorted(m.index[m["n"] < min_n].astype(str))
+        rows.append((f, nat, bal, len(m), int(m["n"].min()) if len(m) else 0, ", ".join(low)))
+    out = pd.DataFrame(rows, columns=["feature", "eta2_natural", "eta2_balanced", "n_classes", "min_class_n", "low_n_families"])
+    out["rank_natural"] = out["eta2_natural"].rank(ascending=False, method="min").astype(int)
+    out["rank_balanced"] = out["eta2_balanced"].rank(ascending=False, method="min").astype(int)
+    return out.sort_values(["eta2_balanced", "eta2_natural"], ascending=False).reset_index(drop=True)
 
 
 def feature_by_family(flows: pd.DataFrame, features: list[str], per_family: int = 1500):
@@ -241,12 +288,14 @@ def feature_by_family(flows: pd.DataFrame, features: list[str], per_family: int 
     return fig
 
 
-def correlation(flows: pd.DataFrame, feats: list[str], max_rows: int = 60_000, threshold: float = 0.95):
-    """Spearman-free, fast Pearson on signed-log values, ordered by hierarchical clustering so blocks of
-    redundant features sit together. Returns the figure and the most correlated pairs."""
+def correlation(flows: pd.DataFrame, feats: list[str], per_family: int = 5_000, threshold: float = 0.95):
+    """Pearson correlation on signed-log values of a PER-FAMILY-CAPPED sample (every family keeps up to `per_family`
+    rows, rare ones all of them), ordered by hierarchical clustering so blocks of redundant features sit together.
+    It describes redundancy in this class-capped mixture, not in the natural traffic mix, and it is separate from
+    the exact eta-squared ranking. Returns the figure, the most correlated pairs and the constant columns dropped."""
     plt, _ = _plt()
     from scipy.cluster.hierarchy import leaves_list, linkage
-    z = _signed_log_frame(_sample(flows, max_rows), feats)
+    z = _signed_log_frame(_stratified(flows, per_family), feats)
     keep = [c for c in feats if z[c].nunique(dropna=True) > 1]
     c = z[keep].corr().fillna(0.0)
     order = leaves_list(linkage(1 - np.abs(c.to_numpy()), "average", optimal_ordering=False)) if len(keep) > 2 else range(len(keep))

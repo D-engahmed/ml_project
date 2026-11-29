@@ -1,5 +1,6 @@
 import matplotlib
 import numpy as np
+import pandas as pd
 import pytest
 
 matplotlib.use("Agg")
@@ -47,16 +48,79 @@ def test_attacker_sources_counts_distinct_ips(processed):
 
 def test_feature_ranking_finds_planted_signal(processed, feats):
     r = viz.rank_features_by_separation(processed, feats)
-    assert ((r["eta_squared"] >= 0) & (r["eta_squared"] <= 1)).all()
-    assert r["eta_squared"].is_monotonic_decreasing
-    assert r["eta_squared"].iloc[0] > 0.15            # the synthetic families differ strongly on a few features
-    assert r.set_index("feature").loc["total_length_of_fwd_packets", "eta_squared"] > 0.1
+    for col in ("eta2_natural", "eta2_balanced"):
+        assert ((r[col] >= 0) & (r[col] <= 1)).all()
+    assert r["eta2_balanced"].is_monotonic_decreasing
+    assert r["eta2_natural"].max() > 0.15              # the synthetic families differ strongly on a few features
+    assert r.set_index("feature").loc["total_length_of_fwd_packets", "eta2_natural"] > 0.1
+    assert {"min_class_n", "low_n_families", "rank_natural", "rank_balanced"} <= set(r.columns)
 
 
-def test_feature_ranking_constant_feature_is_zero(processed):
-    d = processed.assign(const_feature=1.0)
-    r = viz.rank_features_by_separation(d, ["const_feature"]).set_index("feature")
-    assert r.loc["const_feature", "eta_squared"] == 0.0
+def test_constant_feature_is_zero_for_both_statistics(processed):
+    d = processed.assign(const_feature=1.0, const_big=123456.789)
+    r = viz.rank_features_by_separation(d, ["const_feature", "const_big"]).set_index("feature")
+    assert (r[["eta2_natural", "eta2_balanced"]] == 0.0).all().all()
+
+
+def _brute(values, groups, weights=None):
+    """Reference eta-squared by definition, with optional per-row weights."""
+    v, g = np.asarray(values, float), np.asarray(groups)
+    w = np.ones(len(v)) if weights is None else np.asarray(weights, float)
+    m = (w * v).sum() / w.sum()
+    sst = (w * (v - m) ** 2).sum()
+    ssb = sum(w[g == k].sum() * ((w[g == k] * v[g == k]).sum() / w[g == k].sum() - m) ** 2 for k in np.unique(g))
+    return ssb / sst
+
+
+def test_eta2_matches_definition_natural_and_equal_weighted():
+    rng = np.random.default_rng(0)
+    g = np.repeat(["A", "B", "C"], [500, 80, 7])
+    v = rng.normal(loc=np.repeat([0.0, 1.0, 4.0], [500, 80, 7]), scale=np.repeat([1.0, 2.0, 0.5], [500, 80, 7]))
+    m = viz._class_moments(v, g)
+    nat, bal = viz.separation_stats(m)
+    assert nat == pytest.approx(_brute(v, g))
+    class_weight = {k: 1.0 / (g == k).sum() for k in "ABC"}                 # each class carries equal total weight
+    assert bal == pytest.approx(_brute(v, g, [class_weight[k] for k in g]))
+
+
+def test_eta2_bounds_hold_on_random_inputs():
+    rng = np.random.default_rng(1)
+    for _ in range(200):
+        k = rng.integers(1, 6)
+        n = rng.integers(1, 50, size=k)
+        g = np.repeat(np.arange(k), n)
+        v = rng.normal(size=n.sum()) * rng.choice([1e-6, 1, 1e6]) + rng.normal() * 10
+        nat, bal = viz.separation_stats(viz._class_moments(v, g))
+        assert 0.0 <= nat <= 1.0 and 0.0 <= bal <= 1.0
+
+
+def test_single_class_and_empty_are_zero():
+    v = np.array([1.0, 2.0, 3.0])
+    assert viz.separation_stats(viz._class_moments(v, np.array(["A"] * 3))) == (0.0, 0.0)
+    assert viz.separation_stats(viz._class_moments(np.array([np.nan]), np.array(["A"]))) == (0.0, 0.0)
+
+
+def test_rare_class_is_exact_and_visible_in_balanced_statistic():
+    """200,000 benign + 20 Heartbleed: a 60k random sample would expect only ~6 Heartbleed rows (sometimes none)."""
+    rng = np.random.default_rng(7)
+    benign = rng.normal(0.0, 1.0, 200_000)
+    hb = rng.normal(5.0, 1.0, 20)
+    fl = pd.DataFrame({"family": ["BENIGN"] * 200_000 + ["Heartbleed"] * 20, "x": np.r_[benign, hb], "noise": rng.normal(size=200_020)})
+    r = viz.rank_features_by_separation(fl, ["x", "noise"], min_n=30).set_index("feature")
+    assert r.loc["x", "eta2_natural"] < 0.01                          # natural eta2 hides the feature
+    assert r.loc["x", "eta2_balanced"] > 0.7                          # equal weighting exposes it
+    assert r.loc["x", "min_class_n"] == 20 and r.loc["x", "low_n_families"] == "Heartbleed"
+    assert r.loc["noise", "eta2_balanced"] < 0.05
+    assert r.index[0] == "x"
+    t = viz.family_sample_table(fl)
+    assert t.loc["Heartbleed", "flows"] == 20 and bool(t.loc["Heartbleed", "low_n"]) and not t.loc["BENIGN", "low_n"]
+
+
+def test_family_table_lists_every_family_even_with_one_row(processed):
+    t = viz.family_sample_table(processed.iloc[:1].assign(family="Heartbleed"))
+    assert list(t.index) == ["Heartbleed"] and bool(t["low_n"].iloc[0])
+    full = viz.family_sample_table(processed)
+    assert set(full.index) == set(processed["family"].unique()) and full["flows"].sum() == len(processed)
 
 
 def test_correlation_orders_blocks_and_reports_constant_columns(processed, feats):
@@ -64,6 +128,16 @@ def test_correlation_orders_blocks_and_reports_constant_columns(processed, feats
     fig, pairs, dropped = viz.correlation(d, feats + ["const_feature"])
     assert "const_feature" in dropped and fig.axes
     assert (pairs["r"].abs() >= 0.95).all()
+
+
+def test_correlation_sample_keeps_every_rare_family_row():
+    rng = np.random.default_rng(3)
+    n_b = 20_000
+    x = rng.normal(size=n_b + 25)
+    fl = pd.DataFrame({"family": ["BENIGN"] * n_b + ["Heartbleed"] * 25, "a": x, "b": x * 2 + rng.normal(scale=0.01, size=len(x))})
+    assert (viz._stratified(fl, per_family=1000)["family"] == "Heartbleed").sum() == 25
+    _, pairs, _ = viz.correlation(fl, ["a", "b"], per_family=1000)
+    assert len(pairs) == 1
 
 
 def test_feature_by_family_and_pca(processed, feats):
@@ -89,4 +163,11 @@ def test_palette_is_stable_and_complete():
     for fam in viz.FAMILY_ORDER:
         assert fam in viz.FAMILY_COLOR
     assert len(set(viz.FAMILY_COLOR.values())) == len(viz.FAMILY_COLOR)
-    assert np.isfinite([lo for w in viz.PUBLISHED_SCHEDULE.values() for lo, _ in w]).all()
+
+
+
+def test_schedule_overlay_comes_from_the_json_and_ddos_ends_at_16_16():
+    w = viz.published_windows()
+    (lo, hi), = w["DDoS"]
+    assert (lo, hi) == pytest.approx((15 + 56 / 60, 16 + 16 / 60))
+    assert set(w) >= {"BruteForce", "DoS", "WebAttack", "Botnet", "PortScan", "Heartbleed", "Infiltration", "DDoS"}
