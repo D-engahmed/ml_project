@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
+from .datasets.timestamps import analyse_timestamps
 from .schema import (
     UNMAPPED,
     add_label_columns,
@@ -24,6 +25,32 @@ from .schema import (
     normalize_columns,
     numeric_feature_columns,
 )
+
+
+def _timestamp_gate_info(column: pd.Series) -> dict:
+    """`timestamp_unparsed` counts values that are not usable timestamps.
+
+    TEXT columns must satisfy the same whole-string contract as scripts/inspect_cic_release.py (one shared validator):
+    real calendar date, hour 0-23, minute and second 0-59, no trailing text. A date-only string or a value pandas could
+    guess at is therefore counted here. Columns that are already datetimes or numbers (UNSW-NB15 epochs, converted by
+    its adapter) are counted when they cannot be converted. The slash-date ORDER is never decided here.
+    """
+    if pd.api.types.is_datetime64_any_dtype(column) or pd.api.types.is_numeric_dtype(column):
+        parsed = pd.to_datetime(column, errors="coerce", utc=True)
+        out = {"timestamp_unparsed": int(parsed.isna().sum()), "timestamp_contract": "native datetime or number"}
+        if parsed.notna().any():
+            out["time_min"], out["time_max"] = str(parsed.min()), str(parsed.max())
+        return out
+    an = analyse_timestamps(column)
+    blank = an["kind"] == "blank"
+    bad = ~an["valid"] & ~blank
+    out = {"timestamp_unparsed": int((~an["valid"]).sum()), "timestamp_blank": int(blank.sum()),
+           "timestamp_invalid": int(bad.sum()), "timestamp_contract": "whole-string text"}
+    iso = an["valid"] & (an["kind"] == "iso")
+    if iso.any():                                     # slash dates: order undecided, so no span is claimed
+        span = pd.to_datetime(column[iso].astype("string").str.strip(), errors="coerce")
+        out["time_min"], out["time_max"] = str(span.min()), str(span.max())
+    return out
 
 
 def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict:
@@ -56,10 +83,7 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
             state["src_by_family"][family].update(subset["src_ip"].astype(str).value_counts().to_dict())
 
     if "timestamp" in df.columns:
-        timestamp = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
-        info["timestamp_unparsed"] = int(timestamp.isna().sum())
-        if timestamp.notna().any():
-            info["time_min"], info["time_max"] = str(timestamp.min()), str(timestamp.max())
+        info.update(_timestamp_gate_info(df["timestamp"]))
 
     feats = feature_columns(df, cfg)
     numeric = numeric_feature_columns(df, cfg)
@@ -111,7 +135,8 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     unparsed = sum(file.get("timestamp_unparsed", 0) for file in files.values())
     if unparsed:
         warnings.append(
-            f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not parseable. This is a gate, not a statistic: "
+            f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not valid timestamps (whole-string contract: real date, "
+            "hour 0-23, minute and second 0-59, no trailing text; date-only values fail too). This is a gate, not a statistic: "
             "run scripts/inspect_cic_release.py for the reasons; the loader must not drop these rows silently."
         )
     if state["unmapped"]:

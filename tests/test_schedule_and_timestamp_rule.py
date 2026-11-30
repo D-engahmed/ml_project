@@ -163,12 +163,28 @@ def test_12h_repair_has_no_canary_so_the_gate_stays_closed():
     assert not r.is_open and "no canary" in r.reasons[0]
 
 
-def test_iso_files_need_no_rule_but_unknown_or_mixed_formats_close_the_gate():
-    assert evaluate_timestamp_gate({}, None, ["iso", "iso"]).is_open
-    assert not evaluate_timestamp_gate({}, None, ["iso", "slash"]).is_open
-    assert not evaluate_timestamp_gate({}, None, ["iso", None]).is_open
-    assert not evaluate_timestamp_gate({}, None, ["unknown"]).is_open
-    assert not evaluate_timestamp_gate({}, None, []).is_open
+def test_iso_files_also_need_a_declared_clock_convention():
+    """ISO settles day/month order, not 12-hour vs 24-hour: a schedule match cannot stand in for the declaration."""
+    r = evaluate_timestamp_gate({}, None, ["iso", "iso"])
+    assert not r.is_open and "declared clock convention" in r.reasons[0] and "schedule match cannot" in r.reasons[0]
+    assert not evaluate_timestamp_gate({"dataset": {"timestamp": {}}}, None, ["iso"]).is_open
+    for ts in ({"clock": "24h"}, {"dayfirst": True, "clock": "24h"}, {"dayfirst": False, "clock": "24h"}):
+        r = evaluate_timestamp_gate({"dataset": {"timestamp": ts}}, None, ["iso"])
+        assert r.is_open and r.rule.clock == "24h"
+    assert not evaluate_timestamp_gate({"dataset": {"timestamp": {"clock": "12h_repair", "pm_before_hour": 8}}}, None, ["iso"]).is_open
+
+
+def test_unknown_mixed_or_empty_formats_close_the_gate_even_with_a_rule():
+    profile = {"dataset": {"timestamp": GOOD}}
+    assert not evaluate_timestamp_gate(profile, Honest(), ["iso", "slash"]).is_open
+    assert not evaluate_timestamp_gate(profile, Honest(), ["iso", None]).is_open
+    assert not evaluate_timestamp_gate(profile, Honest(), ["unknown"]).is_open
+    assert not evaluate_timestamp_gate(profile, Honest(), []).is_open
+
+
+def test_slash_dates_need_dayfirst_in_the_rule():
+    r = gate(Honest(), timestamp={"clock": "24h"})
+    assert not r.is_open and "dayfirst" in r.reasons[0]
 
 
 def test_real_loader_does_not_consume_a_rule_in_phase_a():
@@ -177,15 +193,17 @@ def test_real_loader_does_not_consume_a_rule_in_phase_a():
     cfg = load_dataset_config("cic_ids2017")
     r = evaluate_timestamp_gate(cfg, data, ["slash"])
     assert not r.is_open
+    assert not evaluate_timestamp_gate(cfg, data, ["iso"]).is_open           # the shipped profile declares no clock convention
 
 
 # ---- clock is judged on its own, also for ISO dates ----------------------------------------------------
-def _verdict(clock, order="NOT_APPLICABLE", problems=()):
+def _verdict(clock="24H_PLAUSIBLE", order="NOT_APPLICABLE", problems=()):
     return {"problems": list(problems), "clock_status": clock, "clock": f"clock {clock}",
             "date_order_status": order, "date_order": f"order {order}"}
 
 
-OPEN = GateResult(True, [])
+OPEN = GateResult(True, [])                                              # open but with no declared rule attached
+DECLARED = GateResult(True, [], TimestampRule(dayfirst=None, clock="24h"))     # a declared, valid 24h rule
 
 
 @pytest.mark.parametrize("clock", ["12H_SUSPECTED", "UNDETERMINED", "CONFLICT"])
@@ -194,28 +212,44 @@ def test_unresolved_clock_blocks_even_when_date_order_is_not_applicable(clock):
     assert any(f"clock is {clock}" in p for p in problems)
 
 
-def test_only_a_24h_clock_with_a_clean_verdict_passes():
-    assert time_gate_problems(_verdict("24H", "NOT_APPLICABLE"), OPEN) == []
-    assert time_gate_problems(_verdict("24H", "DAY_FIRST"), OPEN) == []
-    assert time_gate_problems(_verdict("24H", "AMBIGUOUS"), OPEN)            # date order is judged separately
-    assert time_gate_problems(_verdict("24H", problems=["release verdict is MIXED"]), OPEN) == ["release verdict is MIXED"]
-    assert time_gate_problems(_verdict("24H"), GateResult(False, ["no rule"])) == ["no rule"]
+def test_schedule_plausibility_alone_never_opens_the_clock_gate():
+    """24H_PLAUSIBLE is evidence from an approximate, unverified schedule with no time zone: not a convention."""
+    problems = time_gate_problems(_verdict("24H_PLAUSIBLE"), OPEN)
+    assert any("clock convention is not established" in p and "not authoritative" in p for p in problems)
+    assert any("clock convention is not established" in p for p in time_gate_problems(_verdict("24H_PLAUSIBLE"), GateResult(False, ["no rule"])))
+
+
+def test_declared_rule_plus_plausible_uncontradicted_evidence_is_the_only_way_through():
+    assert time_gate_problems(_verdict("24H_PLAUSIBLE"), DECLARED) == []
+    assert time_gate_problems(_verdict("24H_PLAUSIBLE", "DAY_FIRST"), DECLARED) == []
+    assert time_gate_problems(_verdict("24H_PLAUSIBLE", problems=["release verdict is MIXED"]), DECLARED) == ["release verdict is MIXED"]
+
+
+@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "UNDETERMINED", "CONFLICT", "INVALID"])
+def test_a_declared_rule_cannot_override_contradictory_or_missing_evidence(clock):
+    assert any(f"clock is {clock}" in p for p in time_gate_problems(_verdict(clock), DECLARED))
+
+
+def test_a_12h_repair_declaration_does_not_open_the_gate():
+    rule = TimestampRule(dayfirst=None, clock="12h_repair", pm_before_hour=8)
+    assert time_gate_problems(_verdict("24H_PLAUSIBLE"), GateResult(True, [], rule))        # not a 24h declaration
 
 
 def _v(order, **kw):
-    v = _verdict("24H", order)
+    v = _verdict("24H_PLAUSIBLE", order)
     v.update(kw)
     return v
 
 
 def test_invalid_timestamps_always_block_even_if_the_verdict_has_no_problem_text():
-    problems = time_gate_problems(_v("NOT_APPLICABLE", invalid_timestamps_total=3), OPEN)
+    problems = time_gate_problems(_v("NOT_APPLICABLE", invalid_timestamps_total=3), DECLARED)
     assert any("3 invalid timestamp" in p for p in problems)
     assert time_gate_problems(_verdict("INVALID"), OPEN)                      # an INVALID clock blocks
 
 
 def test_ambiguous_slash_order_blocks_unless_a_proven_rule_settles_it():
     rule = TimestampRule(dayfirst=True, clock="24h")
+    assert time_gate_problems(_v("AMBIGUOUS"), DECLARED)                         # a clock-only rule (dayfirst omitted) does not settle slash order
     assert time_gate_problems(_v("AMBIGUOUS"), OPEN)
     assert time_gate_problems(_v("AMBIGUOUS"), GateResult(False, [], rule)) != []         # rule not proven: still blocked
     assert time_gate_problems(_v("AMBIGUOUS"), GateResult(True, [], rule)) == []           # explicit and proven decision

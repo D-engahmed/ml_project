@@ -92,7 +92,7 @@ def test_corrected_iso_24h(tmp_path):
     write(tmp_path / "x.csv", ["f,1.1.1.1,5,2.2.2.2,80,2017-07-07 15:56:00,1,1,DDoS,-1",
                                "g,1.1.1.1,5,2.2.2.2,80,2017-07-07 09:00:00,1,1,BENIGN,-1"], HEAD_CORR, "utf-8")
     v = run(tmp_path)
-    assert v["release"] == "CORRECTED" and v["clock_status"] == "24H" and v["date_order_status"] == "NOT_APPLICABLE"
+    assert v["release"] == "CORRECTED" and v["clock_status"] == "24H_PLAUSIBLE" and v["date_order_status"] == "NOT_APPLICABLE"
 
 
 def test_unknown_when_no_evidence_is_not_forced_and_not_clean(tmp_path, capsys):
@@ -344,7 +344,7 @@ def test_inspector_label_normaliser_equals_the_schedule_module():
 def test_plausibility_labels_inside_and_outside(original_style):
     f = mod.inspect_file(original_style / "Friday.csv")
     msg = mod.plausibility("DDoS", f["labels"]["DDoS"], SCHED)
-    assert "OUTSIDE" in msg and "not proof" in msg
+    assert "SHIFTED_12H" in msg and "Friday 15:56-16:16" in msg and "not proof" in msg
 
 
 # ---- CLI --------------------------------------------------------------------------------------------
@@ -430,7 +430,8 @@ def test_iso_dates_do_not_bypass_clock_validation(tmp_path):
 def test_iso_clock_24h_needs_positive_afternoon_evidence(tmp_path):
     iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 16:05:00", "DDoS"), ("2017-07-07 09:00:00", "BENIGN")])
     v = run(tmp_path)
-    assert v["clock_status"] == "24H" and v["clock_evidence_by_label"]["DDoS"]["verdict"] == "IN_WINDOW" and v["clean"]
+    assert v["clock_status"] == "24H_PLAUSIBLE" and v["clock_evidence_by_label"]["DDoS"]["verdict"] == "IN_WINDOW" and v["clean"]
+    assert "does NOT establish" in v["clock"]                      # plausibility, never the convention
 
 
 def test_iso_clock_12h_suspected_blocks(tmp_path):
@@ -478,10 +479,11 @@ def test_partial_label_evidence_never_confirms_24h(tmp_path):
 
 
 def test_label_clock_evidence_unit():
-    e = {"start": "15:56", "end": "16:16"}
-    assert mod.label_clock_evidence({"15": 3, "16": 2}, e)["verdict"] == "IN_WINDOW"
-    assert mod.label_clock_evidence({"3": 3, "4": 2}, e)["verdict"] == "SHIFTED_12H"
-    assert mod.label_clock_evidence({"3": 3, "15": 2}, e)["verdict"] == "MIXED"
+    e = {"day": "Friday", "start": "15:56", "end": "16:16"}
+    fri = 1 << 4
+    assert mod.label_clock_evidence({f"{fri}:{15 * 60 + 56}": 3, f"{fri}:{16 * 60}": 2}, e)["verdict"] == "IN_WINDOW"
+    assert mod.label_clock_evidence({f"{fri}:{3 * 60 + 56}": 3, f"{fri}:{4 * 60}": 2}, e)["verdict"] == "SHIFTED_12H"
+    assert mod.label_clock_evidence({f"{fri}:{3 * 60 + 56}": 3, f"{fri}:{15 * 60 + 56}": 2}, e)["verdict"] == "MIXED"
     assert mod.label_clock_evidence({}, e)["verdict"] == "NO_DATA"
 
 
@@ -489,3 +491,103 @@ def test_clock_without_a_schedule_is_undetermined(tmp_path):
     iso_folder(tmp_path, [GOOD_ROW])
     v = mod.verdict([mod.inspect_file(tmp_path / "iso.csv")], None)
     assert v["clock_status"] == "UNDETERMINED"
+
+
+# ---- minute-level precision and the published weekday ----------------------------------------------------------
+def ddos_at(tmp_path, when):
+    iso_folder(tmp_path, [(when, "DDoS")])
+    return run(tmp_path)["clock_evidence_by_label"]["DDoS"]
+
+
+@pytest.mark.parametrize("hhmmss,verdict", [
+    ("15:55:59", "OFFSET_OR_INACCURATE"),      # one second before the first published minute
+    ("15:56:00", "IN_WINDOW"),                 # first minute
+    ("16:00:00", "IN_WINDOW"),
+    ("16:16:00", "IN_WINDOW"),                 # last published minute
+    ("16:16:59", "IN_WINDOW"),                 # still inside that minute
+    ("16:17:00", "OFFSET_OR_INACCURATE"),
+    ("15:00:00", "OFFSET_OR_INACCURATE"),      # an integer-hour rule (15 <= h <= 16) would have accepted this ...
+    ("16:59:00", "OFFSET_OR_INACCURATE"),      # ... and this
+    ("03:55:00", "OFFSET_OR_INACCURATE"),      # 12-hour shifted boundaries: 03:56 .. 04:16
+    ("03:56:00", "SHIFTED_12H"),
+    ("04:16:30", "SHIFTED_12H"),
+    ("04:17:00", "OFFSET_OR_INACCURATE"),
+])
+def test_clock_evidence_compares_the_complete_interval_at_minute_resolution(tmp_path, hhmmss, verdict):
+    assert ddos_at(tmp_path, f"2017-07-07 {hhmmss}")["verdict"] == verdict
+
+
+def test_integer_hour_edges_no_longer_count_as_in_window(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:00:00", "DDoS"), ("2017-07-07 16:59:00", "DDoS")])
+    v = run(tmp_path)
+    assert v["clock_evidence_by_label"]["DDoS"]["in_window"] == 0 and v["clock_status"] == "UNDETERMINED"
+
+
+def test_every_afternoon_schedule_row_matches_only_its_own_weekday_and_minutes(tmp_path):
+    import datetime as dt
+
+    from nids_core.datasets.timestamps import WEEKDAYS
+    days = {"Tuesday": "2017-07-04", "Wednesday": "2017-07-05", "Thursday": "2017-07-06", "Friday": "2017-07-07"}
+    for a in SCHED["attacks"]:
+        if mod._hours(a["start"]) < mod.AFTERNOON_FROM_HOUR:
+            continue
+        label = a["page_name"].split(" (")[0]
+        right = f"{days[a['day']]} {a['start']}:30"
+        ev = mod.label_clock_evidence({f"{1 << WEEKDAYS.index(a['day'])}:{mod._minutes(a['start'])}": 1}, a)
+        assert ev["verdict"] == "IN_WINDOW", label
+        assert dt.date.fromisoformat(right[:10]).strftime("%A") == a["day"]       # the fixture dates really are that weekday
+
+
+@pytest.mark.parametrize("date,weekday", [("2017-07-03", "Monday"), ("2017-07-04", "Tuesday"), ("2017-07-05", "Wednesday"),
+                                          ("2017-07-06", "Thursday"), ("2017-07-08", "Saturday"), ("2017-07-09", "Sunday")])
+def test_ddos_at_the_right_time_on_the_wrong_weekday_is_not_evidence(tmp_path, date, weekday):
+    iso_folder(tmp_path, [(f"{date} 15:56:00", "DDoS"), (f"{date} 16:05:00", "DDoS")])
+    v = run(tmp_path)
+    ev = v["clock_evidence_by_label"]["DDoS"]
+    assert ev["verdict"] == "WRONG_WEEKDAY" and ev["in_window"] == 0 and ev["wrong_weekday"] == 2
+    assert v["clock_status"] == "UNDETERMINED" and v["clock_status"] != "24H_PLAUSIBLE"
+
+
+def test_thursday_ddos_does_not_match_the_friday_schedule_but_friday_does(tmp_path):
+    assert ddos_at(tmp_path, "2017-07-06 15:56:00")["verdict"] == "WRONG_WEEKDAY"
+    other = tmp_path / "fri"
+    other.mkdir()
+    assert ddos_at(other, "2017-07-07 15:56:00")["verdict"] == "IN_WINDOW"
+
+
+def test_a_12h_shift_on_the_wrong_weekday_is_not_12h_evidence(tmp_path):
+    iso_folder(tmp_path, [("2017-07-06 03:56:00", "DDoS")])
+    v = run(tmp_path)
+    assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "WRONG_WEEKDAY" and v["clock_status"] == "UNDETERMINED"
+
+
+def test_right_and_wrong_weekday_rows_together_are_only_partial(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-06 15:56:00", "DDoS")])
+    v = run(tmp_path)
+    assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "PARTIAL" and v["clock_status"] == "UNDETERMINED"
+
+
+def test_slash_date_with_open_order_matches_if_either_reading_is_the_published_weekday_and_says_so(tmp_path):
+    write(tmp_path / "s.csv", ["a,10.0.0.1,5,10.0.0.2,80,5/7/2017 15:20,1,1,1,Heartbleed"])    # Wed 5 July or Sun 7 May
+    v = run(tmp_path)
+    ev = v["clock_evidence_by_label"]["Heartbleed"]
+    assert ev["verdict"] == "IN_WINDOW" and ev["weekday_ambiguous"] == 1
+    assert v["date_order_status"] == "AMBIGUOUS"                                           # still not chosen
+
+
+def test_weekdays_of_the_capture_week_are_right():
+    import pandas as pd
+
+    from nids_core.datasets.timestamps import WEEKDAYS, analyse_timestamps
+    an = analyse_timestamps(pd.Series([f"2017-07-0{d} 10:00" for d in range(3, 8)] + ["2016-02-29 10:00", "2000-01-01 00:00"]))
+    names = [[WEEKDAYS[i] for i in range(7) if m >> i & 1] for m in an["wd_mask"]]
+    assert names == [["Monday"], ["Tuesday"], ["Wednesday"], ["Thursday"], ["Friday"], ["Monday"], ["Saturday"]]
+
+
+def test_exit_zero_means_components_passed_not_that_the_clock_is_resolved(original_style, capsys):
+    """Docstring contract: exit 0 with an unresolved clock and an ambiguous date order."""
+    assert mod.main([str(original_style)]) == 0
+    out = capsys.readouterr().out
+    assert "clock_status: 12H_SUSPECTED" in out and "date_order_status: AMBIGUOUS" in out
+    assert "does NOT mean the clock convention or the slash date order is resolved" in out
+    assert "NOT mean the clock convention or the slash date" in mod.__doc__

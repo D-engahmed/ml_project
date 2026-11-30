@@ -3,6 +3,11 @@
 Phase A scope: VALIDATE a rule and PROVE that a loader consumes it. No loader parses with this
 rule yet, so every real gate that needs a rule stays closed. Nothing here converts a real timestamp.
 
+The clock convention is a DECLARED, documented decision (`clock` in the dataset profile), never an inference. Evidence
+from the data (hour values, the published schedule) can only CONTRADICT a declaration, not replace it: the schedule is
+approximate, unverified and names no time zone, so a match proves nothing about the convention. ISO dates need the
+declaration too: they settle day/month order and say nothing about 12-hour vs 24-hour hours.
+
 Why a behavioural proof and not a flag: a Boolean saying "the loader handles timestamps" can be
 stale or set by mistake. Instead the gate hands the consumer a few strings whose calendar meaning is
 unambiguous under the rule, and compares what comes back. A missing method, an exception or a wrong
@@ -29,7 +34,7 @@ class TimestampRuleError(ValueError):
 
 @dataclass(frozen=True)
 class TimestampRule:
-    dayfirst: bool
+    dayfirst: bool | None     # only needed for slash-style dates; None for ISO-only datasets
     clock: str
     pm_before_hour: int | None = None
 
@@ -41,8 +46,8 @@ def parse_timestamp_rule(raw: object) -> TimestampRule:
     unknown = sorted(set(raw) - KEYS)
     if unknown:
         raise TimestampRuleError(f"unknown timestamp rule keys: {unknown}")
-    if not isinstance(raw.get("dayfirst"), bool):
-        raise TimestampRuleError("dayfirst must be true or false")
+    if raw.get("dayfirst") is not None and not isinstance(raw.get("dayfirst"), bool):
+        raise TimestampRuleError("dayfirst must be true or false (or omitted for ISO-only datasets)")
     clock = raw.get("clock")
     if clock not in CLOCKS:
         raise TimestampRuleError(f"clock must be one of {CLOCKS}")
@@ -52,7 +57,7 @@ def parse_timestamp_rule(raw: object) -> TimestampRule:
             raise TimestampRuleError("12h_repair needs pm_before_hour as an integer from 1 to 12")
     elif pm is not None:
         raise TimestampRuleError("pm_before_hour is only valid with clock: 12h_repair")
-    return TimestampRule(dayfirst=raw["dayfirst"], clock=clock, pm_before_hour=pm)
+    return TimestampRule(dayfirst=raw.get("dayfirst"), clock=clock, pm_before_hour=pm)
 
 
 @runtime_checkable
@@ -79,7 +84,7 @@ class GateResult:
 
 
 def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats: Iterable[str | None]) -> GateResult:
-    """Open only if the files need no rule (all ISO) or a valid rule is PROVEN to be consumed."""
+    """Open only if a valid DECLARED rule exists and, for slash dates, is PROVEN to be consumed by the loader."""
     formats = list(date_formats)
     reasons: list[str] = []
     if not formats:
@@ -92,15 +97,21 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
         reasons.append("mixed date formats in one folder (ISO and slash-style)")
     if reasons:
         return GateResult(False, reasons)
-    if present == {"iso"}:
-        return GateResult(True, [])
-
     dataset = profile.get("dataset", {})
     try:
         rule = parse_timestamp_rule(dataset.get("timestamp"))
     except TimestampRuleError as exc:
         legacy = " The legacy key timestamp_format is not read by any code." if "timestamp_format" in dataset else ""
-        return GateResult(False, [f"slash-style dates need an explicit timestamp rule: {exc}.{legacy}"])
+        what = "slash-style dates need" if present == {"slash"} else "ISO dates still need a declared clock convention, so they need"
+        return GateResult(False, [f"{what} an explicit timestamp rule in the dataset profile ({exc}); a schedule match cannot "
+                                  f"establish the convention.{legacy}"])
+    if present == {"iso"}:
+        if rule.clock != "24h":
+            return GateResult(False, [f"no canary defined for clock={rule.clock!r}: its semantics are not decided yet"], rule)
+        # 24h means 'take the hours as written': the loader's native ISO parse is that identity, so no consumer proof is needed
+        return GateResult(True, [], rule)
+    if rule.dayfirst is None:
+        return GateResult(False, ["slash-style dates need dayfirst: true or false in the timestamp rule"], rule)
     if not callable(getattr(consumer, "apply_timestamp_rule", None)):
         return GateResult(False, ["the loader does not implement apply_timestamp_rule, so the rule would be ignored"], rule)
     canary = canary_for(rule)
@@ -116,16 +127,19 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
     return GateResult(True, [], rule)
 
 
+CONTRADICTED_CLOCKS = ("INVALID", "CONFLICT", "12H_SUSPECTED")
+
+
 def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
 
-    * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block; they are never
-      informational.
-    * The clock is judged on its own: ISO dates make day/month order irrelevant but say nothing about whether hour
-      values are on a 24-hour clock, so 12H_SUSPECTED, UNDETERMINED, CONFLICT and INVALID block ISO files too.
-      Only a 24H clock passes without a separately justified exception.
-    * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it (a recorded decision, not a guess);
-      CONFLICT and UNKNOWN always block; hard evidence that contradicts the rule blocks.
+    * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block.
+    * The clock needs BOTH a declared convention (a valid rule with clock '24h' in the profile) AND data evidence that
+      does not contradict it and is positively plausible (`24H_PLAUSIBLE`). Evidence alone never opens the gate: the
+      schedule is approximate, unverified and has no time zone. A declaration alone never opens it either:
+      12H_SUSPECTED, CONFLICT, INVALID and UNDETERMINED all block, ISO dates included.
+    * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it; CONFLICT and UNKNOWN always block;
+      hard evidence that contradicts the rule blocks.
     """
     problems = list(verdict.get("problems", []))             # release not clean, columns, malformed rows, invalid timestamps
     problems += gate.reasons                                 # no valid rule, or the loader does not apply it
@@ -133,14 +147,20 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     if invalid and not any("invalid timestamp" in p for p in problems):
         problems.append(f"{invalid} invalid timestamp(s)")
     clock = verdict.get("clock_status")
-    if clock != "24H":
-        problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
-    order = verdict.get("date_order_status")
     rule = gate.rule if gate.is_open else None
-    if order == "AMBIGUOUS" and rule is None:
+    if clock in CONTRADICTED_CLOCKS:
+        problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
+    elif clock != "24H_PLAUSIBLE":
+        problems.append(f"clock is {clock}: the data cannot even plausibly support a 24-hour clock. {verdict.get('clock', '')}".strip())
+    if rule is None or rule.clock != "24h":
+        problems.append("clock convention is not established: it needs a declared timestamp rule with clock: 24h; "
+                        "schedule plausibility is not authoritative (approximate, unverified, no time zone)")
+    order = verdict.get("date_order_status")
+    if order == "AMBIGUOUS" and (rule is None or rule.dayfirst is None):
         problems.append(f"date order is AMBIGUOUS and no proven explicit rule settles it: {verdict.get('date_order', 'no detail')}")
     elif order in ("CONFLICT", "UNKNOWN"):
         problems.append(f"date order is {order}: {verdict.get('date_order', 'no detail')}")
-    elif order in ("DAY_FIRST", "MONTH_FIRST") and rule is not None and rule.dayfirst != (order == "DAY_FIRST"):
+    elif order in ("DAY_FIRST", "MONTH_FIRST") and rule is not None and rule.dayfirst is not None \
+            and rule.dayfirst != (order == "DAY_FIRST"):
         problems.append(f"the timestamp rule says dayfirst={rule.dayfirst} but the files hold hard evidence for {order}")
     return problems

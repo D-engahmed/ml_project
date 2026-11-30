@@ -67,3 +67,24 @@ def test_unparsed_timestamps_are_a_gate_not_a_statistic(tmp_path, raw_flows, cfg
 def test_clean_timestamps_keep_the_gate_open(tmp_path, raw_flows, cfg):
     rep = audit_files([_write(tmp_path, raw_flows, "c.csv", "corrected")], cfg)
     assert rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 0
+
+
+def test_date_only_value_is_rejected_even_though_pandas_parses_it(tmp_path, raw_flows, cfg):
+    """pandas.to_datetime accepts '2017-07-07'; the shared whole-string contract (a time component is required) does not."""
+    import pandas as pd
+    assert not pd.isna(pd.to_datetime("2017-07-07"))                  # the premise: pandas is more lenient
+    raw = raw_flows.copy()
+    raw["Timestamp"] = raw["Timestamp"].astype("string")
+    raw.loc[raw.index[:2], "Timestamp"] = "2017-07-07"
+    rep = audit_files([_write(tmp_path, raw, "d.csv", "corrected")], cfg)
+    assert not rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 2
+
+
+def test_audit_and_inspector_agree_on_the_same_values(tmp_path, raw_flows, cfg):
+    from nids_core.datasets.timestamps import analyse_timestamps
+    values = ["2017-07-07 15:56:00", "2017-07-07", "2017-07-07 15:99", "2017-07-07 15:56:00 PM", "2017-02-29 10:00:00", "2016-02-29 10:00:00"]
+    bad = int((~analyse_timestamps(pd.Series(values, dtype="string"))["valid"]).sum())
+    raw = raw_flows.iloc[: len(values)].copy()
+    raw["Timestamp"] = pd.Series(values, index=raw.index, dtype="string")
+    rep = audit_files([_write(tmp_path, raw, "p.csv", "corrected")], cfg)
+    assert rep["timestamp_unparsed_total"] == bad == 4
