@@ -411,6 +411,8 @@ def label_clock_evidence(slots: dict[str, int], entry: dict) -> dict:
     published weekday is one of its readings it is counted as `unresolved_weekday`, neither confirming nor contradicting.
     in_window     the date can only be the published weekday AND start <= time <= end (end minute inclusive)
     shifted_12h   the date can only be the published weekday AND time + 12 h falls inside the window (12-hour clock)
+    Verdicts: SHIFTED_12H needs shifted rows ONLY (no in_window, wrong_weekday, other or unresolved row beside them); shifted rows
+    beside any of those are PARTIAL_SHIFTED (inconclusive, never a veto); in_window + shifted is MIXED (a genuine conflict).
     wrong_weekday the time (or time + 12 h) fits, but no reading of the date is the published weekday
     unresolved_weekday  the time fits, one reading of the date is the published weekday and another reading is not
     other         everything else (time zone offset, schedule inaccuracy, ...)
@@ -434,8 +436,10 @@ def label_clock_evidence(slots: dict[str, int], entry: dict) -> dict:
             other += c
     if inside and shifted:
         verdict_ = "MIXED"
-    elif shifted and not inside:
-        verdict_ = "SHIFTED_12H"
+    elif shifted and not (inside or wrong or other or unresolved):
+        verdict_ = "SHIFTED_12H"             # ONLY clean, consistent shifted evidence is a hard contradiction
+    elif shifted:
+        verdict_ = "PARTIAL_SHIFTED"         # shifted rows beside wrong-weekday / other / unresolved rows: inconclusive
     elif inside and not (shifted or wrong or other or unresolved):
         verdict_ = "IN_WINDOW"
     elif inside:

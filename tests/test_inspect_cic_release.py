@@ -671,3 +671,81 @@ def test_cli_reports_an_invalid_schedule_file_and_uses_the_one_it_was_given(tmp_
     out = tmp_path / "v.json"
     mod.main([str(tmp_path / "data"), "--schedule", str(path), "--out", str(out)])
     assert json.loads(out.read_text(encoding="utf-8"))["verdict"]["clock_status"] == "UNDETERMINED"
+
+
+# ---- partial 12-hour evidence is inconclusive; only CLEAN shifted evidence is a hard contradiction -----------------
+FRI, THU, SAT = 1 << 4, 1 << 3, 1 << 5
+DDOS = next(a for a in SCHED["attacks"] if a["dataset_label_prefix"] == "ddos")          # Friday 15:56-16:16
+
+
+def _slot(mask, hh, mm):
+    return f"{mask}:{hh * 60 + mm}"
+
+
+@pytest.mark.parametrize("slots,why", [
+    ({_slot(FRI, 3, 56): 1, _slot(THU, 15, 56): 1}, "shifted + wrong weekday"),
+    ({_slot(FRI, 3, 56): 1, _slot(FRI, 9, 0): 1}, "shifted + other (outside every published reading)"),
+    ({_slot(FRI, 3, 56): 1, _slot(FRI | THU, 15, 56): 1}, "shifted + unresolved weekday"),
+    ({_slot(FRI, 3, 56): 50, _slot(THU, 15, 56): 1}, "many shifted rows with one stray wrong-weekday row"),
+])
+def test_shifted_rows_beside_wrong_other_or_unresolved_rows_are_inconclusive(slots, why):
+    ev = mod.label_clock_evidence(slots, DDOS)
+    assert ev["shifted_12h"] >= 1
+    assert ev["verdict"] == "PARTIAL_SHIFTED", why
+
+
+def test_clean_shifted_evidence_and_genuine_mixed_conflicts_keep_their_verdicts():
+    assert mod.label_clock_evidence({_slot(FRI, 3, 56): 3, _slot(FRI, 4, 0): 2}, DDOS)["verdict"] == "SHIFTED_12H"
+    # in_window + shifted is MIXED whatever else is present
+    assert mod.label_clock_evidence({_slot(FRI, 3, 56): 1, _slot(FRI, 15, 56): 1}, DDOS)["verdict"] == "MIXED"
+    assert mod.label_clock_evidence({_slot(FRI, 3, 56): 1, _slot(FRI, 15, 56): 1, _slot(THU, 15, 56): 1}, DDOS)["verdict"] == "MIXED"
+
+
+def _gate_for(tmp_path, rule):
+    import pandas as pd
+
+    from nids_core.datasets.timestamp_rule import evaluate_timestamp_gate, time_gate_problems
+
+    class Honest:
+        def apply_timestamp_rule(self, values, rule):
+            return pd.to_datetime(values, dayfirst=rule.dayfirst, format="mixed")
+
+    infos = [mod.inspect_file(p) for p in sorted(tmp_path.glob("*.csv"))]
+    v = mod.verdict(infos, SCHED)
+    gate = evaluate_timestamp_gate({"dataset": {"timestamp": rule}}, Honest(), [f["date_format"] for f in infos])
+    return v, gate, time_gate_problems(v, gate)
+
+
+def _slash_folder(tmp_path, rows):
+    write(tmp_path / "sl.csv", [f"f{i},10.0.0.1,5,10.0.0.2,80,{ts},1,1,1,{lab}" for i, (ts, lab) in enumerate(rows)])   # original style
+
+
+@pytest.mark.parametrize("rows,kind", [
+    ([("2017-07-06 15:56:00", "DDoS"), ("2017-07-07 03:56:00", "DDoS")], "iso"),        # Thursday 15:56 + Friday 03:56
+    ([("2017-07-07 09:00:00", "DDoS"), ("2017-07-07 03:56:00", "DDoS")], "iso"),        # shifted + other
+    ([("6/1/2017 15:56", "DDoS"), ("7/7/2017 3:56", "DDoS")], "slash"),                # 6/1/2017: Fri 6 Jan or Thu 1 Jun; plus a Friday shifted row
+])
+def test_partial_12h_evidence_is_not_a_folder_level_veto_against_a_declared_24h_rule(tmp_path, rows, kind):
+    (_slash_folder if kind == "slash" else iso_folder)(tmp_path, rows)
+    v, gate, problems = _gate_for(tmp_path, {"dayfirst": True, "clock": "24h"} if kind == "slash" else {"clock": "24h"})
+    assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "PARTIAL_SHIFTED"
+    assert v["clock_status"] == "UNDETERMINED" and gate.is_open
+    assert not any("12H_SUSPECTED" in p or "clock is" in p for p in problems), problems
+    assert problems == []                                                                # nothing else is wrong with these files
+
+
+def test_clean_12h_shift_still_blocks_a_declared_24h_rule_and_mixed_still_conflicts(tmp_path):
+    iso_folder(tmp_path, [("2017-07-07 03:56:00", "DDoS"), ("2017-07-07 04:10:00", "DDoS")])
+    v, gate, problems = _gate_for(tmp_path, {"clock": "24h"})
+    assert v["clock_status"] == "12H_SUSPECTED" and any("clock is 12H_SUSPECTED" in p for p in problems)
+    other = tmp_path / "mixed"
+    other.mkdir()
+    iso_folder(other, [("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 03:58:00", "DDoS"), ("2017-07-06 15:56:00", "DDoS")])
+    v, gate, problems = _gate_for(other, {"clock": "24h"})
+    assert v["clock_status"] == "CONFLICT" and any("clock is CONFLICT" in p for p in problems)
+
+
+def test_invalid_timestamps_still_block_beside_partial_shifted_evidence(tmp_path):
+    iso_folder(tmp_path, [("2017-07-06 15:56:00", "DDoS"), ("2017-07-07 03:56:00", "DDoS"), ("2017-07-07 15:99:00", "DDoS")])
+    v, gate, problems = _gate_for(tmp_path, {"clock": "24h"})
+    assert v["clock_status"] == "INVALID" and any("invalid timestamp" in p for p in problems)

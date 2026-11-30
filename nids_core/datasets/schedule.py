@@ -16,7 +16,7 @@ from ..schema import UNMAPPED, label_to_family
 from .timestamps import WEEKDAYS
 
 SCHEDULE_DIR = Path(__file__).resolve().parents[2] / "configs" / "datasets"
-_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_HHMM = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 
 class ScheduleError(ValueError):
@@ -52,6 +52,8 @@ def load_schedule(dataset_id: str = "cic_ids2017", path: str | Path | None = Non
 
 
 def validate_schedule(sched: dict) -> None:
+    if not isinstance(sched, dict):
+        raise ScheduleError(f"schedule must be a JSON object, got {type(sched).__name__}")
     if sched.get("use") != "plausibility_only":
         raise ScheduleError("schedule must declare use='plausibility_only'")
     if not sched.get("source_uncertainty"):
@@ -64,11 +66,16 @@ def validate_schedule(sched: dict) -> None:
         for key in ("page_name", "dataset_label_prefix", "source_text", "day", "start", "end", "kind"):
             if not a.get(key):
                 raise ScheduleError(f"{a.get('page_name', '?')}: missing {key}")
+            if not isinstance(a[key], str) or not a[key].strip():          # a number or list would raise TypeError later
+                raise ScheduleError(f"{a.get('page_name', '?')}: {key} must be a non-empty string, got {type(a[key]).__name__}")
+        if not normalize_label(a["dataset_label_prefix"]):
+            raise ScheduleError(f"{a['page_name']}: label prefix {a['dataset_label_prefix']!r} has no letters or digits, "
+                                "so it would match every label")
         if a["day"] not in WEEKDAYS:
             raise ScheduleError(f"{a['page_name']}: day {a['day']!r} is not one of {', '.join(WEEKDAYS)}")
         if a["kind"] not in ("window", "envelope"):
             raise ScheduleError(f"{a['page_name']}: kind must be window or envelope")
-        if not (_HHMM.match(a["start"]) and _HHMM.match(a["end"])):
+        if not (_HHMM.fullmatch(a["start"]) and _HHMM.fullmatch(a["end"])):
             raise ScheduleError(f"{a['page_name']}: times must be HH:MM")
         if hours(a["start"]) >= hours(a["end"]):
             raise ScheduleError(f"{a['page_name']}: start must be before end")

@@ -174,7 +174,7 @@ def time_gate_notes(verdict: dict) -> list[str]:
         notes.append("the schedule neither supports nor contradicts the declared 24-hour clock: "
                      f"{verdict.get('clock', 'no detail')} The declaration stands on its own.")
     weak = {lab: e["verdict"] for lab, e in (verdict.get("clock_evidence_by_label") or {}).items()
-            if e["verdict"] in ("WRONG_WEEKDAY", "AMBIGUOUS_WEEKDAY", "PARTIAL", "OFFSET_OR_INACCURATE")}
+            if e["verdict"] in ("WRONG_WEEKDAY", "AMBIGUOUS_WEEKDAY", "PARTIAL", "PARTIAL_SHIFTED", "OFFSET_OR_INACCURATE")}
     if weak:
         notes.append(f"inconclusive schedule evidence per label (not a veto): {weak}")
     return notes

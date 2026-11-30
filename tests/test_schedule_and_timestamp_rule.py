@@ -89,12 +89,31 @@ def test_web_attack_labels_resolve_to_their_own_rows_and_family_plot_keeps_all_t
     lambda s: s.update(attacks=[]),
     lambda s: s.pop("attacks"),
     lambda s: s["attacks"].append("not an object"),
+    # wrong TYPES must be ScheduleError, never TypeError/AttributeError later in the inspection
+    lambda s: s["attacks"][0].update(start=1556),
+    lambda s: s["attacks"][0].update(end=["16:16"]),
+    lambda s: s["attacks"][0].update(start=15.56),
+    lambda s: s["attacks"][0].update(start="15:56\n"),
+    lambda s: s["attacks"][0].update(page_name=5),
+    lambda s: s["attacks"][0].update(source_text=["15:56 - 16:16"]),
+    lambda s: s["attacks"][0].update(kind=["window"]),
+    lambda s: s["attacks"][0].update(kind=True),
+    lambda s: s["attacks"][0].update(dataset_label_prefix=5),
+    lambda s: s["attacks"][0].update(dataset_label_prefix="   "),
+    lambda s: s["attacks"][0].update(dataset_label_prefix="---"),       # normalises to '' and would match every label
+    lambda s: s["attacks"][0].update(day=["Friday"]),
 ])
 def test_schedule_validation_rejects_bad_files(mutate):
     s = copy.deepcopy(load_schedule())
     mutate(s)
     with pytest.raises(ScheduleError):
         validate_schedule(s)
+
+
+@pytest.mark.parametrize("bad", [[], "schedule", None, 5])
+def test_schedule_that_is_not_a_json_object_is_a_schedule_error(bad):
+    with pytest.raises(ScheduleError):
+        validate_schedule(bad)
 
 
 # ---- rule validation --------------------------------------------------------------------------------
