@@ -84,6 +84,7 @@ def _load_normalizer():
 canonical_header, NORMALIZER = _load_normalizer()
 
 try:   # the ONE timestamp validator, shared with nids_core.audit; the inspector must run from a checkout of the repo
+    from nids_core.datasets.schedule import ScheduleError, validate_schedule
     from nids_core.datasets.timestamps import analyse_timestamps, weekday_bit
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(f"Run this script from a checkout of the repository (nids_core must be importable): {exc}") from exc
@@ -125,10 +126,17 @@ def detect_encoding(path: Path, candidates=ENCODINGS) -> str:
 
 
 def load_schedule(path: Path | None = None) -> dict | None:
+    """The schedule, validated by the same rules as the plots (ScheduleError on a missing/misspelled weekday etc.)."""
     p = Path(path) if path else DEFAULT_SCHEDULE
     if not p.exists():
         return None
-    return json.loads(p.read_text(encoding="utf-8"))
+    return checked_schedule(json.loads(p.read_text(encoding="utf-8")))
+
+
+def checked_schedule(schedule: dict | None) -> dict | None:
+    if schedule is not None:
+        validate_schedule(schedule)
+    return schedule
 
 
 def _hours(hhmm: str) -> float:
@@ -230,6 +238,8 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
     `schedule` selects which labels get minute-and-weekday evidence recorded (default: the repository schedule)."""
     if schedule is _DEFAULT_SCHEDULE:
         schedule = load_schedule()
+    else:
+        schedule = checked_schedule(schedule)
     info = {"file": path.name, "size_mb": round(path.stat().st_size / 1024**2, 1), "encoding": None,
             "encoding_source": "override" if encoding else "detected", "encoding_error": None,
             "n_columns": 0, "header_columns": [], "duplicate_header_names": [], "records_total": 0, "blank_lines": 0,
@@ -396,25 +406,28 @@ def _minutes(hhmm: str) -> int:
 def label_clock_evidence(slots: dict[str, int], entry: dict) -> dict:
     """One label's rows against its OWN published row: the right weekday AND the complete interval, at minute resolution.
 
-    slots maps 'weekday-mask:minute-of-day' to a row count (a slash date whose order is open can be two weekdays; it
-    matches if either is the published one, and is counted in `weekday_ambiguous`).
-    in_window     right weekday and start <= time <= end (the end minute is inclusive: the page gives minutes)
-    shifted_12h   right weekday and time + 12 h falls inside the window (a 12-hour clock without AM/PM)
-    wrong_weekday the time (or time + 12 h) fits, but the date is not the published weekday
+    slots maps 'weekday-mask:minute-of-day' to a row count. A slash date whose order is open can be two different
+    weekdays; the inspector does not know the order, so such a row is NEVER positive (or 12-hour) evidence: if the
+    published weekday is one of its readings it is counted as `unresolved_weekday`, neither confirming nor contradicting.
+    in_window     the date can only be the published weekday AND start <= time <= end (end minute inclusive)
+    shifted_12h   the date can only be the published weekday AND time + 12 h falls inside the window (12-hour clock)
+    wrong_weekday the time (or time + 12 h) fits, but no reading of the date is the published weekday
+    unresolved_weekday  the time fits, one reading of the date is the published weekday and another reading is not
     other         everything else (time zone offset, schedule inaccuracy, ...)
     Plausibility only: the schedule is approximate, has no time zone, and its authors' windows are reported as inaccurate."""
     day_bit = weekday_bit(entry["day"])
     lo, hi = _minutes(entry["start"]), _minutes(entry["end"])
-    inside = shifted = wrong = other = ambiguous = 0
+    inside = shifted = wrong = other = unresolved = 0
     for key, c in slots.items():
         mask, minute = (int(x) for x in key.split(":"))
         fits, fits_shifted = lo <= minute <= hi, lo <= minute + 720 <= hi
-        if mask & day_bit and fits:
+        only_published_day = mask == day_bit                # one reading, or every reading gives the same weekday
+        if (fits or fits_shifted) and mask & day_bit and not only_published_day:
+            unresolved += c                                  # the date order decides the weekday, and it is not known here
+        elif only_published_day and fits:
             inside += c
-            ambiguous += c if mask & ~day_bit else 0
-        elif mask & day_bit and fits_shifted:
+        elif only_published_day and fits_shifted:
             shifted += c
-            ambiguous += c if mask & ~day_bit else 0
         elif fits or fits_shifted:
             wrong += c
         else:
@@ -423,10 +436,12 @@ def label_clock_evidence(slots: dict[str, int], entry: dict) -> dict:
         verdict_ = "MIXED"
     elif shifted and not inside:
         verdict_ = "SHIFTED_12H"
-    elif inside and not (shifted or wrong or other):
+    elif inside and not (shifted or wrong or other or unresolved):
         verdict_ = "IN_WINDOW"
     elif inside:
         verdict_ = "PARTIAL"                 # some rows right, some not: neither confirms nor contradicts
+    elif unresolved and not (wrong or other):
+        verdict_ = "AMBIGUOUS_WEEKDAY"       # only rows whose weekday depends on the unknown date order
     elif wrong:
         verdict_ = "WRONG_WEEKDAY"
     elif other:
@@ -434,7 +449,7 @@ def label_clock_evidence(slots: dict[str, int], entry: dict) -> dict:
     else:
         verdict_ = "NO_DATA"
     return {"day": entry["day"], "window": f"{entry['start']}-{entry['end']}", "in_window": inside, "shifted_12h": shifted,
-            "wrong_weekday": wrong, "other": other, "weekday_ambiguous": ambiguous, "verdict": verdict_}
+            "wrong_weekday": wrong, "other": other, "unresolved_weekday": unresolved, "verdict": verdict_}
 
 
 def clock_status(files: list[dict], schedule: dict | None) -> tuple[str, str, dict]:
@@ -560,7 +575,7 @@ def plausibility(label: str, d: dict, schedule: dict | None) -> str:
     e = label_clock_evidence(d["slots"], entries[0])
     shifted = f" shifted_12h={e['shifted_12h']}" if _hours(entries[0]["start"]) >= AFTERNOON_FROM_HOUR else ""
     return (f"published {e['day']} {e['window']}: in_window={e['in_window']}{shifted} wrong_weekday={e['wrong_weekday']} "
-            f"other={e['other']} -> {e['verdict']} (plausibility only, not proof either way)")
+            f"unresolved_weekday={e['unresolved_weekday']} other={e['other']} -> {e['verdict']} (plausibility only, not proof either way)")
 
 
 def main(argv=None) -> int:
@@ -575,13 +590,17 @@ def main(argv=None) -> int:
     if not paths:
         print(f"No CSV files under {a.folder}. Extract the ZIP first.")
         return 2
-    schedule = load_schedule(a.schedule)
+    try:
+        schedule = load_schedule(a.schedule)
+    except ScheduleError as exc:
+        print(f"Schedule file is invalid: {exc}")
+        return 2
     if schedule is None:
         print("note: schedule JSON not found; clock evidence will be UNDETERMINED")
     files = []
     for p in paths:
         print(f"... {p.name}", flush=True)
-        files.append(inspect_file(p, strict=not a.lenient, encoding=a.encoding))
+        files.append(inspect_file(p, strict=not a.lenient, encoding=a.encoding, schedule=schedule))
     v = verdict(files, schedule)
     print("\n=== PER FILE ===")
     for f in files:

@@ -134,10 +134,11 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
 
     * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block.
-    * The clock needs BOTH a declared convention (a valid rule with clock '24h' in the profile) AND data evidence that
-      does not contradict it and is positively plausible (`24H_PLAUSIBLE`). Evidence alone never opens the gate: the
-      schedule is approximate, unverified and has no time zone. A declaration alone never opens it either:
-      12H_SUSPECTED, CONFLICT, INVALID and UNDETERMINED all block, ISO dates included.
+    * The clock convention must be DECLARED: a valid rule with clock '24h' in the profile that the loader demonstrably
+      applies. Schedule agreement never establishes it (the schedule is approximate, unverified, has no time zone).
+    * The schedule can only VETO: INVALID, CONFLICT (mixed or contradictory) and 12H_SUSPECTED block even with a
+      declaration. Inconclusive evidence (UNDETERMINED: no afternoon label, wrong weekday, partial, offset, approximate
+      window) is not proof against a declared convention and does not block; it is reported by `time_gate_notes`.
     * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it; CONFLICT and UNKNOWN always block;
       hard evidence that contradicts the rule blocks.
     """
@@ -150,8 +151,8 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     rule = gate.rule if gate.is_open else None
     if clock in CONTRADICTED_CLOCKS:
         problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
-    elif clock != "24H_PLAUSIBLE":
-        problems.append(f"clock is {clock}: the data cannot even plausibly support a 24-hour clock. {verdict.get('clock', '')}".strip())
+    elif clock not in ("24H_PLAUSIBLE", "UNDETERMINED"):
+        problems.append(f"clock status is {clock!r}: the inspector verdict is missing or unrecognised")
     if rule is None or rule.clock != "24h":
         problems.append("clock convention is not established: it needs a declared timestamp rule with clock: 24h; "
                         "schedule plausibility is not authoritative (approximate, unverified, no time zone)")
@@ -164,3 +165,16 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
             and rule.dayfirst != (order == "DAY_FIRST"):
         problems.append(f"the timestamp rule says dayfirst={rule.dayfirst} but the files hold hard evidence for {order}")
     return problems
+
+
+def time_gate_notes(verdict: dict) -> list[str]:
+    """Non-blocking caveats a human should read when the gate opens: the schedule could not back the declaration."""
+    notes = []
+    if verdict.get("clock_status") == "UNDETERMINED":
+        notes.append("the schedule neither supports nor contradicts the declared 24-hour clock: "
+                     f"{verdict.get('clock', 'no detail')} The declaration stands on its own.")
+    weak = {lab: e["verdict"] for lab, e in (verdict.get("clock_evidence_by_label") or {}).items()
+            if e["verdict"] in ("WRONG_WEEKDAY", "AMBIGUOUS_WEEKDAY", "PARTIAL", "OFFSET_OR_INACCURATE")}
+    if weak:
+        notes.append(f"inconclusive schedule evidence per label (not a veto): {weak}")
+    return notes

@@ -18,6 +18,7 @@ from nids_core.datasets.timestamp_rule import (
     TimestampRuleError,
     evaluate_timestamp_gate,
     parse_timestamp_rule,
+    time_gate_notes,
     time_gate_problems,
 )
 
@@ -80,6 +81,14 @@ def test_web_attack_labels_resolve_to_their_own_rows_and_family_plot_keeps_all_t
     lambda s: s["attacks"][0].update(start="11:00", end="10:00"),
     lambda s: s["attacks"][0].update(kind="guess"),
     lambda s: s["attacks"][0].pop("source_text"),
+    lambda s: s["attacks"][0].pop("day"),
+    lambda s: s["attacks"][0].update(day="Fryday"),
+    lambda s: s["attacks"][0].update(day="friday"),
+    lambda s: s["attacks"][0].update(day=""),
+    lambda s: s["attacks"][0].update(day=5),
+    lambda s: s.update(attacks=[]),
+    lambda s: s.pop("attacks"),
+    lambda s: s["attacks"].append("not an object"),
 ])
 def test_schedule_validation_rejects_bad_files(mutate):
     s = copy.deepcopy(load_schedule())
@@ -206,8 +215,8 @@ OPEN = GateResult(True, [])                                              # open 
 DECLARED = GateResult(True, [], TimestampRule(dayfirst=None, clock="24h"))     # a declared, valid 24h rule
 
 
-@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "UNDETERMINED", "CONFLICT"])
-def test_unresolved_clock_blocks_even_when_date_order_is_not_applicable(clock):
+@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "CONFLICT"])
+def test_contradicted_clock_blocks_even_when_date_order_is_not_applicable(clock):
     problems = time_gate_problems(_verdict(clock, "NOT_APPLICABLE"), OPEN)
     assert any(f"clock is {clock}" in p for p in problems)
 
@@ -219,15 +228,46 @@ def test_schedule_plausibility_alone_never_opens_the_clock_gate():
     assert any("clock convention is not established" in p for p in time_gate_problems(_verdict("24H_PLAUSIBLE"), GateResult(False, ["no rule"])))
 
 
-def test_declared_rule_plus_plausible_uncontradicted_evidence_is_the_only_way_through():
+def test_declared_rule_with_nothing_contradicting_it_is_the_only_way_through():
     assert time_gate_problems(_verdict("24H_PLAUSIBLE"), DECLARED) == []
     assert time_gate_problems(_verdict("24H_PLAUSIBLE", "DAY_FIRST"), DECLARED) == []
     assert time_gate_problems(_verdict("24H_PLAUSIBLE", problems=["release verdict is MIXED"]), DECLARED) == ["release verdict is MIXED"]
 
 
-@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "UNDETERMINED", "CONFLICT", "INVALID"])
-def test_a_declared_rule_cannot_override_contradictory_or_missing_evidence(clock):
+@pytest.mark.parametrize("clock", ["12H_SUSPECTED", "CONFLICT", "INVALID"])
+def test_a_declared_rule_cannot_override_contradictory_evidence(clock):
     assert any(f"clock is {clock}" in p for p in time_gate_problems(_verdict(clock), DECLARED))
+
+
+def test_inconclusive_schedule_evidence_is_not_a_veto_against_a_declared_24h_clock():
+    """UNDETERMINED = no mapped afternoon label, wrong weekday, partial, offset or approximate-window mismatch."""
+    v = _verdict("UNDETERMINED")
+    v["clock_evidence_by_label"] = {"DDoS": {"verdict": "WRONG_WEEKDAY"}}
+    assert time_gate_problems(v, DECLARED) == []
+    notes = time_gate_notes(v)                                         # reported, never hidden
+    assert any("neither supports nor contradicts" in n for n in notes) and any("WRONG_WEEKDAY" in n for n in notes)
+    assert time_gate_notes(_verdict("24H_PLAUSIBLE")) == []
+
+
+def test_inconclusive_evidence_never_establishes_the_convention_either():
+    """The veto-only policy must not turn into 'no evidence, no problem': without a declaration the gate stays closed."""
+    for gate_ in (OPEN, GateResult(False, ["no rule"])):
+        assert any("clock convention is not established" in p for p in time_gate_problems(_verdict("UNDETERMINED"), gate_))
+    assert time_gate_problems(_verdict("UNDETERMINED"), GateResult(True, [], TimestampRule(dayfirst=None, clock="12h_repair", pm_before_hour=8)))
+
+
+def test_declared_rule_still_needs_the_loader_canary_where_a_loader_must_apply_it():
+    """Slash dates: the rule has to be APPLIED by the loader (canary), however inconclusive the schedule evidence is.
+    ISO dates with only `clock: 24h` have nothing to apply, so no canary is relevant there (D-006)."""
+    closed = gate(NoMethod(), formats=("slash",), timestamp=GOOD)
+    assert not closed.is_open and time_gate_problems(_verdict("UNDETERMINED", "DAY_FIRST"), closed)
+    assert not gate(IgnoresRule(), formats=("slash",), timestamp=GOOD).is_open
+    opened = gate(Honest(), formats=("slash",), timestamp=GOOD)
+    assert opened.is_open and time_gate_problems(_verdict("UNDETERMINED", "DAY_FIRST"), opened) == []
+
+
+def test_missing_or_unknown_clock_status_blocks():
+    assert any("missing or unrecognised" in p for p in time_gate_problems(_verdict(None), DECLARED))
 
 
 def test_a_12h_repair_declaration_does_not_open_the_gate():

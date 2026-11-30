@@ -567,12 +567,46 @@ def test_right_and_wrong_weekday_rows_together_are_only_partial(tmp_path):
     assert v["clock_evidence_by_label"]["DDoS"]["verdict"] == "PARTIAL" and v["clock_status"] == "UNDETERMINED"
 
 
-def test_slash_date_with_open_order_matches_if_either_reading_is_the_published_weekday_and_says_so(tmp_path):
-    write(tmp_path / "s.csv", ["a,10.0.0.1,5,10.0.0.2,80,5/7/2017 15:20,1,1,1,Heartbleed"])    # Wed 5 July or Sun 7 May
+def test_slash_date_whose_readings_give_different_weekdays_is_never_positive_evidence(tmp_path):
+    """5/7/2017 is Wednesday 5 July day-first (Heartbleed is published for Wednesday) but Sunday 7 May month-first."""
+    write(tmp_path / "s.csv", ["a,10.0.0.1,5,10.0.0.2,80,5/7/2017 15:20,1,1,1,Heartbleed"])
     v = run(tmp_path)
     ev = v["clock_evidence_by_label"]["Heartbleed"]
-    assert ev["verdict"] == "IN_WINDOW" and ev["weekday_ambiguous"] == 1
-    assert v["date_order_status"] == "AMBIGUOUS"                                           # still not chosen
+    assert ev["verdict"] == "AMBIGUOUS_WEEKDAY" and ev["unresolved_weekday"] == 1 and ev["in_window"] == 0
+    assert v["clock_status"] == "UNDETERMINED" and v["date_order_status"] == "AMBIGUOUS"
+
+
+def test_slash_date_whose_readings_agree_on_the_weekday_is_ordinary_evidence(tmp_path):
+    """7/7/2017 is the same day in both readings (Friday), so nothing is ambiguous."""
+    write(tmp_path / "s.csv", ["a,10.0.0.1,5,10.0.0.2,80,7/7/2017 15:56,1,1,1,DDoS"])
+    ev = run(tmp_path)["clock_evidence_by_label"]["DDoS"]
+    assert ev["verdict"] == "IN_WINDOW" and ev["in_window"] == 1 and ev["unresolved_weekday"] == 0
+
+
+@pytest.mark.parametrize("dayfirst", [True, False])
+def test_declared_order_cannot_turn_ambiguous_weekday_evidence_into_a_pass(tmp_path, dayfirst):
+    """Integration: only the day-first reading of 5/7/2017 matches the published Wednesday. Whichever order the profile
+    declares (including month-first, which selects the Sunday), the unselected reading must not supply positive evidence."""
+    import pandas as pd
+
+    from nids_core.datasets.timestamp_rule import evaluate_timestamp_gate, time_gate_notes, time_gate_problems
+
+    class Honest:
+        def apply_timestamp_rule(self, values, rule):
+            return pd.to_datetime(values, dayfirst=rule.dayfirst, format="mixed")
+
+    write(tmp_path / "s.csv", ["a,10.0.0.1,5,10.0.0.2,80,5/7/2017 15:20,1,1,1,Heartbleed"])
+    infos = [mod.inspect_file(p) for p in sorted(tmp_path.glob("*.csv"))]
+    v = mod.verdict(infos, SCHED)
+    gate = evaluate_timestamp_gate({"dataset": {"timestamp": {"dayfirst": dayfirst, "clock": "24h"}}}, Honest(),
+                                   [f["date_format"] for f in infos])
+    assert gate.is_open
+    assert v["clock_status"] != "24H_PLAUSIBLE"
+    assert v["clock_evidence_by_label"]["Heartbleed"]["in_window"] == 0
+    assert "24-hour clock plausible" not in v["clock"]
+    problems = time_gate_problems(v, gate)
+    assert not any("clock is" in p for p in problems)               # inconclusive evidence is not a veto ...
+    assert any("neither supports nor contradicts" in n for n in time_gate_notes(v))     # ... but it is reported, not hidden
 
 
 def test_weekdays_of_the_capture_week_are_right():
@@ -591,3 +625,49 @@ def test_exit_zero_means_components_passed_not_that_the_clock_is_resolved(origin
     assert "clock_status: 12H_SUSPECTED" in out and "date_order_status: AMBIGUOUS" in out
     assert "does NOT mean the clock convention or the slash date order is resolved" in out
     assert "NOT mean the clock convention or the slash date" in mod.__doc__
+
+
+# ---- schedule validation reaches the inspector (ScheduleError, never KeyError/ValueError mid-inspection) -------------
+def _schedule_with(**changes):
+    import copy
+    s = copy.deepcopy(SCHED)
+    s["attacks"][0].update(changes)
+    return s
+
+
+@pytest.mark.parametrize("day", ["Fryday", "friday", "", None, 7])
+def test_inspect_file_rejects_a_misspelled_or_wrong_type_weekday_with_schedule_error(tmp_path, day):
+    from nids_core.datasets.schedule import ScheduleError
+    iso_folder(tmp_path, [GOOD_ROW])
+    with pytest.raises(ScheduleError):
+        mod.inspect_file(next(tmp_path.glob("*.csv")), schedule=_schedule_with(day=day))
+
+
+def test_inspect_file_rejects_a_missing_weekday_with_schedule_error(tmp_path):
+    import copy
+
+    from nids_core.datasets.schedule import ScheduleError
+    iso_folder(tmp_path, [GOOD_ROW])
+    s = copy.deepcopy(SCHED)
+    del s["attacks"][0]["day"]
+    with pytest.raises(ScheduleError, match="missing day"):
+        mod.inspect_file(next(tmp_path.glob("*.csv")), schedule=s)
+
+
+def test_cli_reports_an_invalid_schedule_file_and_uses_the_one_it_was_given(tmp_path, capsys):
+    import copy
+    (tmp_path / "data").mkdir()
+    iso_folder(tmp_path / "data", [GOOD_ROW])
+    bad = copy.deepcopy(SCHED)
+    bad["attacks"][0]["day"] = "Fryday"
+    path = tmp_path / "bad_schedule.json"
+    path.write_text(json.dumps(bad), encoding="utf-8")
+    assert mod.main([str(tmp_path / "data"), "--schedule", str(path)]) == 2
+    assert "Schedule file is invalid" in capsys.readouterr().out
+    # --schedule is really passed through to inspect_file: an empty-attacks-free minimal schedule changes the evidence
+    good = copy.deepcopy(SCHED)
+    good["attacks"] = [a for a in good["attacks"] if a["dataset_label_prefix"] != "ddos"]
+    path.write_text(json.dumps(good), encoding="utf-8")
+    out = tmp_path / "v.json"
+    mod.main([str(tmp_path / "data"), "--schedule", str(path), "--out", str(out)])
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"]["clock_status"] == "UNDETERMINED"

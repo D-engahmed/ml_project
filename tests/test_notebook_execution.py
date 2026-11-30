@@ -101,13 +101,13 @@ def test_iso_dates_with_12h_suspected_clock_stop_the_gate(tmp_path, monkeypatch)
     assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "clock is 12H_SUSPECTED" in str(exc.value)
 
 
-def test_iso_dates_with_undetermined_clock_stop_the_gate(tmp_path, monkeypatch):
+def test_iso_dates_with_undetermined_clock_and_no_declaration_stop_the_gate(tmp_path, monkeypatch):
     _iso_folder(tmp_path, [("2017-07-04 09:30:00", "FTP-Patator"), ("2017-07-04 10:00:00", "BENIGN"),
                            ("2017-07-04 11:00:00", "BENIGN")])
     nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch)
     with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
         client.execute()
-    assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "clock is UNDETERMINED" in str(exc.value)
+    assert "TIME / FORMAT GATE FAILED" in str(exc.value) and "clock convention is not established" in str(exc.value)
 
 
 DECLARED_24H = {"clock": "24h"}
@@ -135,17 +135,27 @@ def test_iso_24h_evidence_plus_a_declared_rule_passes_the_clock_gate(tmp_path, m
 
 @pytest.mark.parametrize("rows,fragment", [
     ([("2017-07-07 03:56:00", "DDoS"), ("2017-07-07 04:10:00", "DDoS")], "clock is 12H_SUSPECTED"),
-    ([("2017-07-04 09:30:00", "FTP-Patator"), ("2017-07-04 10:00:00", "BENIGN")], "clock is UNDETERMINED"),
-    ([("2017-07-06 15:56:00", "DDoS"), ("2017-07-06 16:05:00", "DDoS")], "clock is UNDETERMINED"),      # right time, wrong weekday
-    ([("2017-07-07 15:00:00", "DDoS"), ("2017-07-07 16:59:00", "DDoS")], "clock is UNDETERMINED"),      # right hours, outside the minutes
     ([("2017-07-07 15:56:00", "DDoS"), ("2017-07-07 03:58:00", "DDoS")], "clock is CONFLICT"),
 ])
-def test_a_declared_rule_does_not_override_contradicted_or_missing_evidence(tmp_path, monkeypatch, rows, fragment):
+def test_a_declared_rule_does_not_override_contradicting_evidence(tmp_path, monkeypatch, rows, fragment):
     _iso_folder(tmp_path, rows)
     nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch, rule=DECLARED_24H)
     with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
         client.execute()
     assert "TIME / FORMAT GATE FAILED" in str(exc.value) and fragment in str(exc.value)
+
+
+@pytest.mark.parametrize("rows", [
+    [("2017-07-04 09:30:00", "FTP-Patator"), ("2017-07-04 10:00:00", "BENIGN")],               # no afternoon label at all
+    [("2017-07-06 15:56:00", "DDoS"), ("2017-07-06 16:05:00", "DDoS")],                        # right time, wrong weekday
+    [("2017-07-07 15:00:00", "DDoS"), ("2017-07-07 16:59:00", "DDoS")],                        # outside the published minutes
+])
+def test_inconclusive_schedule_evidence_does_not_veto_a_declared_24h_clock_but_is_reported(tmp_path, monkeypatch, rows):
+    _iso_folder(tmp_path, rows)
+    nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch, rule=DECLARED_24H)
+    client.execute()
+    out = "".join(str(o.get("text", "")) for c in nb.cells if c.cell_type == "code" for o in c.outputs)
+    assert "Gate passed." in out and "neither supports nor contradicts" in out
 
 
 @pytest.mark.parametrize("ts,fragment", [
@@ -162,12 +172,12 @@ def test_invalid_iso_timestamps_stop_the_notebook_gate(tmp_path, monkeypatch, ts
     assert "TIME / FORMAT GATE FAILED" in msg and fragment in msg and "clock is INVALID" in msg
 
 
-def test_leap_day_iso_timestamp_is_valid_so_the_gate_failure_is_not_about_validity(tmp_path, monkeypatch):
-    _iso_folder(tmp_path, [("2016-02-29 15:56:00", "DDoS"), ("2016-02-29 16:05:00", "DDoS")])     # a Monday: wrong weekday
+def test_leap_day_iso_timestamp_is_valid(tmp_path, monkeypatch):
+    """2016-02-29 is a real date (a Monday: the schedule evidence is inconclusive, which is a note and not a veto)."""
+    _iso_folder(tmp_path, [("2016-02-29 15:56:00", "DDoS"), ("2016-02-29 16:05:00", "DDoS")])
     nbclient, nb, client = _run_through_gate(tmp_path, monkeypatch, rule=DECLARED_24H)
-    with pytest.raises(nbclient.exceptions.CellExecutionError) as exc:
-        client.execute()
-    assert "invalid timestamp" not in str(exc.value) and "clock is UNDETERMINED" in str(exc.value)
+    client.execute()
+    assert "Gate passed." in "".join(str(o.get("text", "")) for c in nb.cells if c.cell_type == "code" for o in c.outputs)
 
 
 def test_mixed_hours_within_one_label_stop_the_gate_even_with_iso_dates(tmp_path, monkeypatch):

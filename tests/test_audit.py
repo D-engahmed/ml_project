@@ -88,3 +88,39 @@ def test_audit_and_inspector_agree_on_the_same_values(tmp_path, raw_flows, cfg):
     raw["Timestamp"] = pd.Series(values, index=raw.index, dtype="string")
     rep = audit_files([_write(tmp_path, raw, "p.csv", "corrected")], cfg)
     assert rep["timestamp_unparsed_total"] == bad == 4
+
+
+def test_all_numeric_cic_timestamp_column_uses_the_text_contract_and_matches_the_inspector(tmp_path, raw_flows, cfg):
+    """read_csv infers int64 for a bare-integer Timestamp column and pandas would read it as nanoseconds since 1970;
+    the CIC adapter leaves the column unchanged, so the audit must judge it as text exactly like the inspector does."""
+    import importlib.util
+    from pathlib import Path
+
+    import pandas as pd
+
+    raw = raw_flows.copy()
+    raw["Timestamp"] = [20170707155600 + i for i in range(len(raw))]          # integers, e.g. a stripped YYYYMMDDhhmmss
+    path = _write(tmp_path, raw, "n.csv", "corrected")
+    assert pd.api.types.is_integer_dtype(pd.read_csv(path)["Timestamp"])        # the premise: pandas infers int64 ...
+    assert pd.to_datetime(pd.read_csv(path)["Timestamp"], errors="coerce").notna().all()    # ... and would accept it
+
+    rep = audit_files([path], cfg)
+    assert not rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == len(raw)
+    assert main([path, "--out", str(tmp_path / "out")]) == 1
+
+    spec = importlib.util.spec_from_file_location("inspect_cic_release", Path(__file__).resolve().parents[1] / "scripts" / "inspect_cic_release.py")
+    insp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(insp)
+    info = insp.inspect_file(Path(path))
+    assert info["invalid_timestamps"] == rep["timestamp_unparsed_total"]        # parity: same count from the same file
+
+
+def test_adapter_converted_datetime_column_keeps_native_handling(tmp_path):
+    """UNSW epochs are normalised to datetimes by the adapter; unconvertible ones become NaT and are counted."""
+    import pandas as pd
+
+    from nids_core.audit import _timestamp_gate_info
+    col = pd.to_datetime(pd.Series([1421927414, None, 1421927416]), unit="s", utc=True, errors="coerce")
+    info = _timestamp_gate_info(col)
+    assert info["timestamp_unparsed"] == 1 and "native datetime" in info["timestamp_contract"]
+    assert _timestamp_gate_info(pd.Series([1421927414, 1421927415]))["timestamp_unparsed"] == 2      # bare numbers: text contract

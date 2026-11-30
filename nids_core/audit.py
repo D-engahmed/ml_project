@@ -30,17 +30,19 @@ from .schema import (
 def _timestamp_gate_info(column: pd.Series) -> dict:
     """`timestamp_unparsed` counts values that are not usable timestamps.
 
-    TEXT columns must satisfy the same whole-string contract as scripts/inspect_cic_release.py (one shared validator):
-    real calendar date, hour 0-23, minute and second 0-59, no trailing text. A date-only string or a value pandas could
-    guess at is therefore counted here. Columns that are already datetimes or numbers (UNSW-NB15 epochs, converted by
-    its adapter) are counted when they cannot be converted. The slash-date ORDER is never decided here.
+    Only a column that is ALREADY a datetime (UNSW-NB15 epochs, explicitly normalised by its adapter) is judged natively:
+    values that cannot be converted are NaT and are counted. EVERYTHING else, whatever dtype pandas inferred, is judged
+    as text by the same whole-string contract as scripts/inspect_cic_release.py (one shared validator): real calendar
+    date, hour 0-23, minute and second 0-59, no trailing text. A CIC-IDS2017 Timestamp column of bare integers is
+    therefore counted (read_csv infers int64 and pandas would read it as nanoseconds since 1970), and so is a
+    date-only string. The slash-date ORDER is never decided here.
     """
-    if pd.api.types.is_datetime64_any_dtype(column) or pd.api.types.is_numeric_dtype(column):
-        parsed = pd.to_datetime(column, errors="coerce", utc=True)
-        out = {"timestamp_unparsed": int(parsed.isna().sum()), "timestamp_contract": "native datetime or number"}
-        if parsed.notna().any():
-            out["time_min"], out["time_max"] = str(parsed.min()), str(parsed.max())
+    if pd.api.types.is_datetime64_any_dtype(column):
+        out = {"timestamp_unparsed": int(column.isna().sum()), "timestamp_contract": "native datetime (adapter-converted)"}
+        if column.notna().any():
+            out["time_min"], out["time_max"] = str(column.min()), str(column.max())
         return out
+    column = column.astype("string") if pd.api.types.is_numeric_dtype(column) else column
     an = analyse_timestamps(column)
     blank = an["kind"] == "blank"
     bad = ~an["valid"] & ~blank

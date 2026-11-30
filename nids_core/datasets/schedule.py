@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from ..schema import UNMAPPED, label_to_family
+from .timestamps import WEEKDAYS
 
 SCHEDULE_DIR = Path(__file__).resolve().parents[2] / "configs" / "datasets"
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -55,10 +56,16 @@ def validate_schedule(sched: dict) -> None:
         raise ScheduleError("schedule must declare use='plausibility_only'")
     if not sched.get("source_uncertainty"):
         raise ScheduleError("schedule must record the source's uncertainty")
-    for a in sched.get("attacks", []):
-        for key in ("page_name", "dataset_label_prefix", "source_text", "start", "end", "kind"):
+    if not isinstance(sched.get("attacks"), list) or not sched["attacks"]:
+        raise ScheduleError("schedule needs a non-empty 'attacks' list")
+    for a in sched["attacks"]:
+        if not isinstance(a, dict):
+            raise ScheduleError(f"every attack entry must be an object, got {type(a).__name__}")
+        for key in ("page_name", "dataset_label_prefix", "source_text", "day", "start", "end", "kind"):
             if not a.get(key):
                 raise ScheduleError(f"{a.get('page_name', '?')}: missing {key}")
+        if a["day"] not in WEEKDAYS:
+            raise ScheduleError(f"{a['page_name']}: day {a['day']!r} is not one of {', '.join(WEEKDAYS)}")
         if a["kind"] not in ("window", "envelope"):
             raise ScheduleError(f"{a['page_name']}: kind must be window or envelope")
         if not (_HHMM.match(a["start"]) and _HHMM.match(a["end"])):
