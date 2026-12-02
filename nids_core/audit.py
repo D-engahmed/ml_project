@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
+from .datasets.timestamps import analyse_timestamps
 from .schema import (
     UNMAPPED,
     add_label_columns,
@@ -24,6 +25,34 @@ from .schema import (
     normalize_columns,
     numeric_feature_columns,
 )
+
+
+def _timestamp_gate_info(column: pd.Series) -> dict:
+    """`timestamp_unparsed` counts values that are not usable timestamps.
+
+    Only a column that is ALREADY a datetime (UNSW-NB15 epochs, explicitly normalised by its adapter) is judged natively:
+    values that cannot be converted are NaT and are counted. EVERYTHING else, whatever dtype pandas inferred, is judged
+    as text by the same whole-string contract as scripts/inspect_cic_release.py (one shared validator): real calendar
+    date, hour 0-23, minute and second 0-59, no trailing text. A CIC-IDS2017 Timestamp column of bare integers is
+    therefore counted (read_csv infers int64 and pandas would read it as nanoseconds since 1970), and so is a
+    date-only string. The slash-date ORDER is never decided here.
+    """
+    if pd.api.types.is_datetime64_any_dtype(column):
+        out = {"timestamp_unparsed": int(column.isna().sum()), "timestamp_contract": "native datetime (adapter-converted)"}
+        if column.notna().any():
+            out["time_min"], out["time_max"] = str(column.min()), str(column.max())
+        return out
+    column = column.astype("string") if pd.api.types.is_numeric_dtype(column) else column
+    an = analyse_timestamps(column)
+    blank = an["kind"] == "blank"
+    bad = ~an["valid"] & ~blank
+    out = {"timestamp_unparsed": int((~an["valid"]).sum()), "timestamp_blank": int(blank.sum()),
+           "timestamp_invalid": int(bad.sum()), "timestamp_contract": "whole-string text"}
+    iso = an["valid"] & (an["kind"] == "iso")
+    if iso.any():                                     # slash dates: order undecided, so no span is claimed
+        span = pd.to_datetime(column[iso].astype("string").str.strip(), errors="coerce")
+        out["time_min"], out["time_max"] = str(span.min()), str(span.max())
+    return out
 
 
 def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict:
@@ -56,10 +85,7 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
             state["src_by_family"][family].update(subset["src_ip"].astype(str).value_counts().to_dict())
 
     if "timestamp" in df.columns:
-        timestamp = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
-        info["timestamp_unparsed"] = int(timestamp.isna().sum())
-        if timestamp.notna().any():
-            info["time_min"], info["time_max"] = str(timestamp.min()), str(timestamp.max())
+        info.update(_timestamp_gate_info(df["timestamp"]))
 
     feats = feature_columns(df, cfg)
     numeric = numeric_feature_columns(df, cfg)
@@ -108,6 +134,13 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     warnings = []
     if missing_any:
         warnings.append(f"GATE FAIL: required columns missing in some files: {missing_any}")
+    unparsed = sum(file.get("timestamp_unparsed", 0) for file in files.values())
+    if unparsed:
+        warnings.append(
+            f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not valid timestamps (whole-string contract: real date, "
+            "hour 0-23, minute and second 0-59, no trailing text; date-only values fail too). This is a gate, not a statistic: "
+            "run scripts/inspect_cic_release.py for the reasons; the loader must not drop these rows silently."
+        )
     if state["unmapped"]:
         warnings.append(f"Unmapped labels (review dataset profile): {sorted(state['unmapped'])}")
     if 0 < len(all_attacker_ips) < 10:
@@ -141,6 +174,8 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     return {
         "dataset_id": cfg.get("dataset", {}).get("id", "cic_ids2017"),
         "gate_columns_ok": not missing_any,
+        "gate_timestamps_ok": unparsed == 0,
+        "timestamp_unparsed_total": unparsed,
         "total_rows": state["rows"],
         "label_counts": dict(state["labels"].most_common()),
         "attackers_by_family": attackers,
@@ -155,7 +190,7 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
 def format_report(report: dict) -> str:
     out = [
         f"Dataset: {report.get('dataset_id', 'unknown')}",
-        f"GATE columns ok: {report['gate_columns_ok']}   rows: {report['total_rows']:,}",
+        f"GATE columns ok: {report['gate_columns_ok']}   GATE timestamps ok: {report['gate_timestamps_ok']}   rows: {report['total_rows']:,}",
         "",
         "Labels:",
     ]
@@ -195,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     Path(args.out).mkdir(parents=True, exist_ok=True)
     (Path(args.out) / "audit.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(format_report(report))
-    return 0 if report["gate_columns_ok"] else 1
+    return 0 if report["gate_columns_ok"] and report["gate_timestamps_ok"] else 1
 
 
 if __name__ == "__main__":
