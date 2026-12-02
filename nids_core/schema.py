@@ -1,9 +1,7 @@
-"""Column normalisation, label parsing and family mapping.
+"""Column normalisation, label parsing and feature selection.
 
-The corrected CIC-IDS2017 CSVs use 'Src IP' / 'Dst IP' / 'Flow ID' / 'Timestamp' /
-'Label' / 'Attempted Category' (taken from the authors' labelling notebook). The
-original CSVs use ' Source IP' / ' Destination IP' with leading spaces. Both map to
-the same snake_case names here.
+Dataset adapters map source headers into canonical metadata. Numeric and categorical
+model inputs are selected explicitly from each dataset profile.
 """
 from __future__ import annotations
 
@@ -14,7 +12,11 @@ import numpy as np
 import pandas as pd
 import yaml
 
-META = {"flow_id", "src_ip", "dst_ip", "timestamp", "label", "attempted_category"}
+META = {
+    "flow_id", "src_ip", "dst_ip", "src_port", "timestamp", "end_timestamp",
+    "label", "raw_label", "source_binary_label", "dataset_id", "attack_category",
+    "attempted_category", "label_conflict",
+}
 
 ALIASES = {
     "flow id": "flow_id",
@@ -47,96 +49,119 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     seen: dict[str, int] = {}
     names = []
-    for c in out.columns:
-        s = snake(c)
-        if s in seen:
-            seen[s] += 1
-            s = f"{s}_{seen[s]}"
+    for column in out.columns:
+        normalized = snake(column)
+        if normalized in seen:
+            seen[normalized] += 1
+            normalized = f"{normalized}_{seen[normalized]}"
         else:
-            seen[s] = 0
-        names.append(s)
+            seen[normalized] = 0
+        names.append(normalized)
     out.columns = names
     return out
 
 
 def load_config(path: str | Path | None = None) -> dict:
-    p = Path(path) if path else Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
-    with open(p, encoding="utf-8") as fh:
-        return yaml.safe_load(fh)
+    path = Path(path) if path else Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+    with open(path, encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
 
 
 def parse_label(raw: object) -> tuple[str, bool]:
     """Split 'DoS Hulk - Attempted' into ('DoS Hulk', True)."""
-    s = str(raw).strip()
-    attempted = bool(_ATTEMPTED.search(s))
-    return _ATTEMPTED.sub("", s).strip(), attempted
+    value = str(raw).strip()
+    attempted = bool(_ATTEMPTED.search(value))
+    return _ATTEMPTED.sub("", value).strip(), attempted
 
 
 def label_to_family(base: str, rules: dict[str, list[str]]) -> str:
     low = base.strip().lower()
     for family, prefixes in rules.items():
-        if any(low.startswith(p) for p in prefixes):
+        if any(low.startswith(prefix) for prefix in prefixes):
             return family
     return UNMAPPED
 
 
 def add_label_columns(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
-    """Add base_label, attempted, family, is_attack. Applies the attempted policy.
-
-    Works on unique raw labels, so it stays fast on millions of rows.
-    """
-    lab = cfg["labels"]
+    """Add base_label, attempted, family, is_attack. Applies attempted policy."""
+    label_config = cfg["labels"]
     out = df.copy()
-    uniq = pd.unique(out["label"].astype(str))
-    table = {}
-    for raw in uniq:
-        base, attempted = parse_label(raw)
-        table[raw] = (base, attempted, label_to_family(base, lab["families"]))
+    unique_labels = pd.unique(out["label"].astype(str))
+    mapping = {}
+    for raw_label in unique_labels:
+        base, attempted = parse_label(raw_label)
+        mapping[raw_label] = (base, attempted, label_to_family(base, label_config["families"]))
     raw = out["label"].astype(str)
-    out["base_label"] = raw.map(lambda r: table[r][0])
-    out["attempted"] = raw.map(lambda r: table[r][1]).astype(bool)
-    out["family"] = raw.map(lambda r: table[r][2])
+    out["base_label"] = raw.map(lambda value: mapping[value][0])
+    out["attempted"] = raw.map(lambda value: mapping[value][1]).astype(bool)
+    out["family"] = raw.map(lambda value: mapping[value][2])
 
-    policy = lab.get("attempted_policy", "drop")
+    policy = label_config.get("attempted_policy", "drop")
     if policy == "drop":
         out = out.loc[~out["attempted"]].reset_index(drop=True)
     elif policy == "benign":
-        out.loc[out["attempted"], "family"] = lab["benign_label"]
+        out.loc[out["attempted"], "family"] = label_config["benign_label"]
     elif policy != "keep":
         raise ValueError(f"unknown attempted_policy: {policy}")
 
-    out["is_attack"] = ~out["family"].isin([lab["benign_label"], UNMAPPED])
+    # UNSW-NB15 has an independent binary target. Preserve its meaning even
+    # when attack_cat is missing or unknown and the multiclass family is UNMAPPED.
+    if "source_binary_label" in out.columns:
+        binary = pd.to_numeric(out["source_binary_label"], errors="coerce")
+        if binary.isna().any() or not binary.isin([0, 1]).all():
+            raise ValueError("source_binary_label must contain only 0/1 values.")
+        out["is_attack"] = binary.eq(1)
+    else:
+        out["is_attack"] = ~out["family"].isin([label_config["benign_label"], UNMAPPED])
     return out
 
 
+def numeric_feature_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
+    """Numeric model inputs excluding identifiers, labels and derived metadata."""
+    excluded = set(META) | set(cfg["columns"].get("exclude_features", []))
+    excluded |= {"base_label", "attempted", "family", "is_attack", "episode", "is_duplicate"}
+    return [
+        column for column in df.columns
+        if column not in excluded
+        and pd.api.types.is_numeric_dtype(df[column])
+        and not pd.api.types.is_bool_dtype(df[column])
+    ]
+
+
+def categorical_feature_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
+    """Categorical model inputs explicitly declared by the dataset profile."""
+    configured = cfg.get("features", {}).get("categorical", [])
+    excluded = set(META) | set(cfg["columns"].get("exclude_features", []))
+    return [
+        column for column in configured
+        if column in df.columns and column not in excluded
+        and not pd.api.types.is_numeric_dtype(df[column])
+        and not pd.api.types.is_bool_dtype(df[column])
+    ]
+
+
 def feature_columns(df: pd.DataFrame, cfg: dict) -> list[str]:
-    """Numeric columns that are not metadata, labels or excluded identifiers."""
-    skip = set(META) | set(cfg["columns"].get("exclude_features", []))
-    skip |= {"base_label", "attempted", "family", "is_attack", "episode", "is_duplicate"}
-    return [c for c in df.columns
-            if c not in skip and pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+    """Return model inputs in deterministic order: numeric fields then categoricals."""
+    return numeric_feature_columns(df, cfg) + categorical_feature_columns(df, cfg)
 
 
 def coerce_numeric(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[str]]:
-    """Convert text columns that are mostly numbers (e.g. 'Infinity' strings) to numeric.
-
-    Without this, such columns would be silently dropped from the feature list.
-    Returns the new frame and the list of columns that were converted.
-    """
-    skip = set(META) | set(cfg["columns"].get("exclude_features", []))
+    """Convert text columns that are mostly numbers (e.g. 'Infinity' strings) to numeric."""
+    excluded = set(META) | set(cfg["columns"].get("exclude_features", []))
+    categorical = set(cfg.get("features", {}).get("categorical", []))
     out = df.copy()
     converted = []
-    for c in out.columns:
-        if c in skip or pd.api.types.is_numeric_dtype(out[c]):
+    for column in out.columns:
+        if column in excluded or column in categorical or pd.api.types.is_numeric_dtype(out[column]):
             continue
-        conv = pd.to_numeric(out[c], errors="coerce")
-        if conv.notna().mean() > 0.5:
-            out[c] = conv
-            converted.append(c)
+        numeric = pd.to_numeric(out[column], errors="coerce")
+        if numeric.notna().mean() > 0.5:
+            out[column] = numeric
+            converted.append(column)
     return out, converted
 
 
 def clean_features(df: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
-    """float32 matrix with +/-inf replaced by NaN. Imputation is left to the model stage."""
+    """Numeric float32 frame with +/-inf replaced by NaN."""
     x = df[feats].astype("float32")
     return x.replace([np.inf, -np.inf], np.nan)

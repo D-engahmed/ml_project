@@ -1,0 +1,47 @@
+# Dataset profile for UNSW-NB15.
+dataset:
+  id: unsw_nb15
+  adapter: unsw_nb15
+  description: Argus/Bro-derived UNSW-NB15 network flow records.
+  timestamp_format: unix_seconds
+  label_policy: binary_label_with_attack_category
+
+columns:
+  required_meta: [src_ip, dst_ip, timestamp, label]
+  exclude_features:
+    - id
+    - flow_id
+    - src_ip
+    - dst_ip
+    - src_port
+    - timestamp
+    - end_timestamp
+    - label
+    - raw_label
+    - attack_category
+    - dataset_id
+    - label_conflict
+
+labels:
+  benign_label: BENIGN
+  attempted_policy: keep
+  families:
+    BENIGN: [benign, normal]
+    Analysis: [analysis]
+    Backdoor: [backdoor, backdoors]
+    DoS: [dos]
+    Exploits: [exploit, exploits]
+    Fuzzers: [fuzzer, fuzzers]
+    Generic: [generic]
+    Reconnaissance: [reconnaissance]
+    Shellcode: [shellcode]
+    Worms: [worm]
+    OtherAttack: [attack_unspecified]
+
+features:
+  categorical: [proto, state, service]
+
+splits:
+  attack_episode_gap_minutes: 30
+  benign_block_minutes: 60
+  min_episodes_for_holdout: 2

@@ -1,0 +1,175 @@
+{
+  "dataset_id": "cic_ids2017",
+  "use": "plausibility_only",
+  "source": {
+    "url": "https://www.unb.ca/cic/datasets/ids-2017.html",
+    "retrieved": "2026-11-28",
+    "extraction": "Text extracted from the page by a fetch tool (summary model), not copied by hand from the raw HTML; the raw page was not reachable from the build environment.",
+    "verified_by_human": false
+  },
+  "source_uncertainty": [
+    "The page states no time zone.",
+    "The page mixes a.m./p.m. markers with 24-hour times, sometimes inconsistently (e.g. '14:00 - 15:00 p.m.').",
+    "Entries marked 'envelope' have several sub-windows; start/end are the first start and last end, so quiet gaps inside them exist.",
+    "A match with this schedule is NOT evidence that timestamps were parsed correctly; a mismatch is a reason to look.",
+    "The authors of the improved CIC-IDS2017 release state that the originally published attack timing windows are not fully accurate (relayed in an external review; we have not yet checked the paper). Treat every window here as approximate."
+  ],
+  "normalisation": "start/end are 'HH:MM' on a 24-hour clock chosen so that the interval is plausible; source_text keeps the page's own wording.",
+  "attacks": [
+    {
+      "day": "Tuesday",
+      "page_name": "FTP-Patator",
+      "dataset_label_prefix": "ftp patator",
+      "source_text": "9:20 – 10:20 a.m.",
+      "start": "09:20",
+      "end": "10:20",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Tuesday",
+      "page_name": "SSH-Patator",
+      "dataset_label_prefix": "ssh patator",
+      "source_text": "14:00 – 15:00 p.m.",
+      "start": "14:00",
+      "end": "15:00",
+      "kind": "window",
+      "ampm_marker_in_source": "p.m. (with 24-hour hour)",
+      "note": "Source writes a 24-hour hour followed by p.m."
+    },
+    {
+      "day": "Wednesday",
+      "page_name": "DoS slowloris",
+      "dataset_label_prefix": "dos slowloris",
+      "source_text": "9:47 – 10:10 a.m.",
+      "start": "09:47",
+      "end": "10:10",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Wednesday",
+      "page_name": "DoS Slowhttptest",
+      "dataset_label_prefix": "dos slowhttptest",
+      "source_text": "10:14 – 10:35 a.m.",
+      "start": "10:14",
+      "end": "10:35",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Wednesday",
+      "page_name": "DoS Hulk",
+      "dataset_label_prefix": "dos hulk",
+      "source_text": "10:43 – 11 a.m.",
+      "start": "10:43",
+      "end": "11:00",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Wednesday",
+      "page_name": "DoS GoldenEye",
+      "dataset_label_prefix": "dos goldeneye",
+      "source_text": "11:10 – 11:23 a.m.",
+      "start": "11:10",
+      "end": "11:23",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Wednesday",
+      "page_name": "Heartbleed (Port 444)",
+      "dataset_label_prefix": "heartbleed",
+      "source_text": "15:12 - 15:32",
+      "start": "15:12",
+      "end": "15:32",
+      "kind": "window",
+      "ampm_marker_in_source": "none",
+      "note": "No a.m./p.m. marker; written in 24-hour style."
+    },
+    {
+      "day": "Thursday",
+      "page_name": "Web Attack – Brute Force",
+      "dataset_label_prefix": "web attack brute force",
+      "source_text": "9:20 – 10 a.m.",
+      "start": "09:20",
+      "end": "10:00",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Thursday",
+      "page_name": "Web Attack – XSS",
+      "dataset_label_prefix": "web attack xss",
+      "source_text": "10:15 – 10:35 a.m.",
+      "start": "10:15",
+      "end": "10:35",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Thursday",
+      "page_name": "Web Attack – Sql Injection",
+      "dataset_label_prefix": "web attack sql injection",
+      "source_text": "10:40 – 10:42 a.m.",
+      "start": "10:40",
+      "end": "10:42",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": "Page spelling 'Sql Injection'."
+    },
+    {
+      "day": "Thursday",
+      "page_name": "Infiltration",
+      "dataset_label_prefix": "infiltration",
+      "source_text": "14:19 and 14:20-14:21 p.m.; 14:33 -14:35; 14:53 p.m. – 15:00 p.m.; 15:04 – 15:45 p.m.",
+      "start": "14:19",
+      "end": "15:45",
+      "kind": "envelope",
+      "ampm_marker_in_source": "p.m. (with 24-hour hours)",
+      "note": "Several sub-events; a first Dropbox-download entry has no time on the page."
+    },
+    {
+      "day": "Friday",
+      "page_name": "Botnet ARES",
+      "dataset_label_prefix": "bot",
+      "source_text": "10:02 a.m. – 11:02 a.m.",
+      "start": "10:02",
+      "end": "11:02",
+      "kind": "window",
+      "ampm_marker_in_source": "a.m.",
+      "note": ""
+    },
+    {
+      "day": "Friday",
+      "page_name": "PortScan",
+      "dataset_label_prefix": "portscan",
+      "source_text": "firewall rule on: 13:55 – 13:57 ... 14:35 - 14:35; firewall rule off: 14:51-14:53 ... 15:28-15:29",
+      "start": "13:55",
+      "end": "15:29",
+      "kind": "envelope",
+      "ampm_marker_in_source": "none",
+      "note": "No single overall window is stated on the page."
+    },
+    {
+      "day": "Friday",
+      "page_name": "DDoS LOIT",
+      "dataset_label_prefix": "ddos",
+      "source_text": "15:56 – 16:16",
+      "start": "15:56",
+      "end": "16:16",
+      "kind": "window",
+      "ampm_marker_in_source": "none",
+      "note": ""
+    }
+  ],
+  "label_matching": "dataset_label_prefix is compared with the dataset label after normalisation (lower case, every run of non-alphanumeric characters becomes one space, so en dash, hyphen and a damaged dash all match) as a whole-word prefix. Each prefix must select exactly one entry for its own label; validate_schedule rejects ambiguous prefixes."
+}

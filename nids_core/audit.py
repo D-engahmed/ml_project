@@ -1,10 +1,6 @@
-"""Gate script. Run this on the real CSVs before building anything else.
+"""Dataset quality gate for CIC-IDS2017 and UNSW-NB15 CSV exports.
 
-    python -m nids_core.audit "data/*.csv" --out reports
-
-It answers: are the columns we need present, how are labels spread, how many distinct
-attacker source IPs exist (this bounds how meaningful incident-level results can be),
-how many flows are exact duplicates, and what is broken (inf, NaN, constant columns).
+    python -m nids_core.audit "data/raw/*.csv" --dataset cic_ids2017 --out reports
 """
 from __future__ import annotations
 
@@ -17,14 +13,53 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .schema import UNMAPPED, add_label_columns, coerce_numeric, feature_columns, load_config, normalize_columns
+from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
+from .datasets.timestamps import analyse_timestamps
+from .schema import (
+    UNMAPPED,
+    add_label_columns,
+    categorical_feature_columns,
+    coerce_numeric,
+    feature_columns,
+    load_config,
+    normalize_columns,
+    numeric_feature_columns,
+)
 
 
-def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict) -> dict:
+def _timestamp_gate_info(column: pd.Series) -> dict:
+    """`timestamp_unparsed` counts values that are not usable timestamps.
+
+    Only a column that is ALREADY a datetime (UNSW-NB15 epochs, explicitly normalised by its adapter) is judged natively:
+    values that cannot be converted are NaT and are counted. EVERYTHING else, whatever dtype pandas inferred, is judged
+    as text by the same whole-string contract as scripts/inspect_cic_release.py (one shared validator): real calendar
+    date, hour 0-23, minute and second 0-59, no trailing text. A CIC-IDS2017 Timestamp column of bare integers is
+    therefore counted (read_csv infers int64 and pandas would read it as nanoseconds since 1970), and so is a
+    date-only string. The slash-date ORDER is never decided here.
+    """
+    if pd.api.types.is_datetime64_any_dtype(column):
+        out = {"timestamp_unparsed": int(column.isna().sum()), "timestamp_contract": "native datetime (adapter-converted)"}
+        if column.notna().any():
+            out["time_min"], out["time_max"] = str(column.min()), str(column.max())
+        return out
+    column = column.astype("string") if pd.api.types.is_numeric_dtype(column) else column
+    an = analyse_timestamps(column)
+    blank = an["kind"] == "blank"
+    bad = ~an["valid"] & ~blank
+    out = {"timestamp_unparsed": int((~an["valid"]).sum()), "timestamp_blank": int(blank.sum()),
+           "timestamp_invalid": int(bad.sum()), "timestamp_contract": "whole-string text"}
+    iso = an["valid"] & (an["kind"] == "iso")
+    if iso.any():                                     # slash dates: order undecided, so no span is claimed
+        span = pd.to_datetime(column[iso].astype("string").str.strip(), errors="coerce")
+        out["time_min"], out["time_max"] = str(span.min()), str(span.max())
+    return out
+
+
+def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict:
     """Audit one file and fold its counts into the shared state."""
-    df = normalize_columns(raw)
+    df = adapter.normalize(raw) if adapter is not None else normalize_columns(raw)
     required = cfg["columns"]["required_meta"]
-    missing = [c for c in required if c not in df.columns]
+    missing = [column for column in required if column not in df.columns]
     info: dict = {"rows": int(len(df)), "missing_required": missing}
     if "label" not in df.columns:
         return info
@@ -40,29 +75,36 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict) -> dict:
     state["attempted"] += int(df["attempted"].sum())
     state["rows"] += len(df)
     state["unmapped"].update(df.loc[df["family"] == UNMAPPED, "base_label"].unique().tolist())
+    if "label_conflict" in df.columns:
+        info["label_conflicts"] = int(df["label_conflict"].sum())
+    if "attack_category_unmapped" in df.columns:
+        info["unmapped_attack_categories"] = int(df["attack_category_unmapped"].sum())
 
     if "src_ip" in df.columns:
-        for fam, sub in df.groupby("family"):
-            state["src_by_family"][fam].update(sub["src_ip"].astype(str).value_counts().to_dict())
+        for family, subset in df.groupby("family"):
+            state["src_by_family"][family].update(subset["src_ip"].astype(str).value_counts().to_dict())
 
     if "timestamp" in df.columns:
-        ts = pd.to_datetime(df["timestamp"], errors="coerce")
-        info["timestamp_unparsed"] = int(ts.isna().sum())
-        if ts.notna().any():
-            info["time_min"], info["time_max"] = str(ts.min()), str(ts.max())
+        info.update(_timestamp_gate_info(df["timestamp"]))
 
     feats = feature_columns(df, cfg)
-    x = df[feats]
+    numeric = numeric_feature_columns(df, cfg)
+    categorical = categorical_feature_columns(df, cfg)
     info["n_features"] = len(feats)
-    info["inf_values"] = int(np.isinf(x.to_numpy(dtype="float64", na_value=np.nan)).sum())
-    info["rows_with_nan"] = int(x.isna().any(axis=1).sum())
-    info["duplicate_share"] = float(pd.util.hash_pandas_object(x, index=False).duplicated().mean())
-    const = {c for c in feats if x[c].nunique(dropna=True) <= 1}
-    state["const"] = const if state["const"] is None else state["const"] & const
+    info["n_numeric_features"] = len(numeric)
+    info["n_categorical_features"] = len(categorical)
+    info["categorical_features"] = categorical
+    info["categorical_missing"] = {column: int(df[column].isna().sum()) for column in categorical}
+    numeric_frame = df[numeric]
+    info["inf_values"] = int(np.isinf(numeric_frame.to_numpy(dtype="float64", na_value=np.nan)).sum())
+    info["rows_with_nan"] = int(df[feats].isna().any(axis=1).sum())
+    info["duplicate_share"] = float(pd.util.hash_pandas_object(df[feats], index=False).duplicated().mean())
+    constant = {column for column in feats if df[column].nunique(dropna=True) <= 1}
+    state["const"] = constant if state["const"] is None else state["const"] & constant
     return info
 
 
-def audit_files(paths: list[str], cfg: dict, nrows: int | None = None) -> dict:
+def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=None) -> dict:
     state = {
         "labels": Counter(),
         "attempted": 0,
@@ -73,27 +115,34 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None) -> dict:
         "coerced": set(),
     }
     files = {}
-    for p in paths:
-        raw = pd.read_csv(p, nrows=nrows, low_memory=False, skipinitialspace=True)
-        files[Path(p).name] = audit_frame(raw, cfg, state)
+    for path in paths:
+        raw = pd.read_csv(path, nrows=nrows, low_memory=False, skipinitialspace=True)
+        files[Path(path).name] = audit_frame(raw, cfg, state, adapter=adapter)
 
     benign = cfg["labels"]["benign_label"]
     attackers = {
-        fam: {"distinct_src_ips": len(c), "top_src_ips": c.most_common(3)}
-        for fam, c in state["src_by_family"].items()
-        if fam not in (benign, UNMAPPED)
+        family: {"distinct_src_ips": len(counter), "top_src_ips": counter.most_common(3)}
+        for family, counter in state["src_by_family"].items()
+        if family not in (benign, UNMAPPED)
     }
     all_attacker_ips = set()
-    for fam, c in state["src_by_family"].items():
-        if fam not in (benign, UNMAPPED):
-            all_attacker_ips |= set(c)
+    for family, counter in state["src_by_family"].items():
+        if family not in (benign, UNMAPPED):
+            all_attacker_ips |= set(counter)
 
-    missing_any = sorted({m for f in files.values() for m in f.get("missing_required", [])})
+    missing_any = sorted({column for file in files.values() for column in file.get("missing_required", [])})
     warnings = []
     if missing_any:
         warnings.append(f"GATE FAIL: required columns missing in some files: {missing_any}")
+    unparsed = sum(file.get("timestamp_unparsed", 0) for file in files.values())
+    if unparsed:
+        warnings.append(
+            f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not valid timestamps (whole-string contract: real date, "
+            "hour 0-23, minute and second 0-59, no trailing text; date-only values fail too). This is a gate, not a statistic: "
+            "run scripts/inspect_cic_release.py for the reasons; the loader must not drop these rows silently."
+        )
     if state["unmapped"]:
-        warnings.append(f"Unmapped labels (add to labels.families): {sorted(state['unmapped'])}")
+        warnings.append(f"Unmapped labels (review dataset profile): {sorted(state['unmapped'])}")
     if 0 < len(all_attacker_ips) < 10:
         warnings.append(
             f"Only {len(all_attacker_ips)} distinct attacker source IPs. Incident-level recall will be "
@@ -104,12 +153,29 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None) -> dict:
             f"{state['attempted']} flows ({state['attempted'] / state['rows']:.1%}) are 'Attempted'. "
             f"Policy: {cfg['labels']['attempted_policy']}."
         )
-    dup = [f.get("duplicate_share", 0) for f in files.values()]
-    if dup and max(dup) > 0.05:
-        warnings.append(f"Duplicate flows up to {max(dup):.1%} in a file. Deduplicate before splitting.")
+    conflict_count = sum(file.get("label_conflicts", 0) for file in files.values())
+    if conflict_count:
+        warnings.append(
+            f"{conflict_count} UNSW rows have a conflict between the binary label and attack category; "
+            "the binary label was kept authoritative. Review these records."
+        )
+    unmapped_category_count = sum(
+        file.get("unmapped_attack_categories", 0) for file in files.values()
+    )
+    if unmapped_category_count:
+        warnings.append(
+            f"{unmapped_category_count} UNSW attack rows have missing or unknown attack_cat values; "
+            "they are retained in the OtherAttack family for binary/multiclass training."
+        )
+    duplicates = [file.get("duplicate_share", 0) for file in files.values()]
+    if duplicates and max(duplicates) > 0.05:
+        warnings.append(f"Duplicate flows up to {max(duplicates):.1%} in a file. Deduplicate before splitting.")
 
     return {
+        "dataset_id": cfg.get("dataset", {}).get("id", "cic_ids2017"),
         "gate_columns_ok": not missing_any,
+        "gate_timestamps_ok": unparsed == 0,
+        "timestamp_unparsed_total": unparsed,
         "total_rows": state["rows"],
         "label_counts": dict(state["labels"].most_common()),
         "attackers_by_family": attackers,
@@ -121,18 +187,28 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None) -> dict:
     }
 
 
-def format_report(rep: dict) -> str:
-    out = [f"GATE columns ok: {rep['gate_columns_ok']}   rows: {rep['total_rows']:,}", "", "Labels:"]
-    out += [f"  {k:40s} {v:>10,}" for k, v in rep["label_counts"].items()]
-    out += ["", f"Distinct attacker source IPs: {rep['distinct_attacker_ips']}"]
-    for fam, a in rep["attackers_by_family"].items():
-        out.append(f"  {fam:14s} ips={a['distinct_src_ips']:3d} top={a['top_src_ips']}")
+def format_report(report: dict) -> str:
+    out = [
+        f"Dataset: {report.get('dataset_id', 'unknown')}",
+        f"GATE columns ok: {report['gate_columns_ok']}   GATE timestamps ok: {report['gate_timestamps_ok']}   rows: {report['total_rows']:,}",
+        "",
+        "Labels:",
+    ]
+    out += [f"  {key:40s} {value:>10,}" for key, value in report["label_counts"].items()]
+    out += ["", f"Distinct attacker source IPs: {report['distinct_attacker_ips']}"]
+    for family, details in report["attackers_by_family"].items():
+        out.append(f"  {family:18s} ips={details['distinct_src_ips']:3d} top={details['top_src_ips']}")
     out += ["", "Per file:"]
-    for name, f in rep["files"].items():
-        out.append(f"  {name}: rows={f['rows']:,} dup={f.get('duplicate_share', 0):.1%} "
-                   f"inf={f.get('inf_values', 0)} nan_rows={f.get('rows_with_nan', 0)} "
-                   f"span={f.get('time_min', '?')} .. {f.get('time_max', '?')}")
-    out += ["", "Warnings:"] + [f"  - {w}" for w in rep["warnings"]] if rep["warnings"] else ["", "No warnings."]
+    for name, details in report["files"].items():
+        out.append(
+            f"  {name}: rows={details['rows']:,} dup={details.get('duplicate_share', 0):.1%} "
+            f"inf={details.get('inf_values', 0)} nan_rows={details.get('rows_with_nan', 0)} "
+            f"span={details.get('time_min', '?')} .. {details.get('time_max', '?')}"
+        )
+    if report["warnings"]:
+        out += ["", "Warnings:"] + [f"  - {warning}" for warning in report["warnings"]]
+    else:
+        out += ["", "No warnings."]
     return "\n".join(out)
 
 
@@ -141,18 +217,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("paths", nargs="+", help="CSV paths or globs")
     ap.add_argument("--out", default="reports")
     ap.add_argument("--nrows", type=int, default=None, help="read only the first N rows per file")
-    ap.add_argument("--config", default=None)
-    a = ap.parse_args(argv)
-    files = sorted({f for p in a.paths for f in glob.glob(p)})
+    ap.add_argument("--dataset", choices=supported_datasets(), default="cic_ids2017")
+    ap.add_argument("--config", default=None, help="Explicit config overrides the selected dataset profile.")
+    args = ap.parse_args(argv)
+    files = sorted({file for pattern in args.paths for file in glob.glob(pattern)})
     if not files:
         print("no files matched")
         return 2
-    cfg = load_config(a.config)
-    rep = audit_files(files, cfg, a.nrows)
-    Path(a.out).mkdir(parents=True, exist_ok=True)
-    (Path(a.out) / "audit.json").write_text(json.dumps(rep, indent=2, default=str), encoding="utf-8")
-    print(format_report(rep))
-    return 0 if rep["gate_columns_ok"] else 1
+    cfg = load_config(args.config) if args.config else load_dataset_config(args.dataset)
+    adapter = get_dataset_adapter(args.dataset)
+    report = audit_files(files, cfg, args.nrows, adapter=adapter)
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    (Path(args.out) / "audit.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    print(format_report(report))
+    return 0 if report["gate_columns_ok"] and report["gate_timestamps_ok"] else 1
 
 
 if __name__ == "__main__":

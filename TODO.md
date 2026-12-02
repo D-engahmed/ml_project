@@ -22,8 +22,12 @@ This file is the source of truth for implementation status. Check an item only w
 - [x] Audit command for required columns, label inventory, numeric coercion, NaN/Inf, duplicates, and attacker source-IP counts.
 - [x] Data build command producing Parquet and a manifest.
 - [x] Starter dataset audit and EDA notebook.
+- [x] Dataset adapter contract and separate CIC-IDS2017 / UNSW-NB15 profiles.
+- [x] UNSW binary-label preservation, attack-category conflict flags, and explicit OtherAttack fallback.
+- [x] Train-fitted categorical one-hot preprocessing for configured nominal fields.
+- [ ] Add bounded-memory chunked CSV-to-Parquet ingestion.
 - [ ] Identify exact dataset release and record source, date, hashes, and usage terms.
-- [ ] Run full audit on actual local CSVs and commit a sanitized audit summary (no raw IP addresses).
+- [ ] Run full audit on actual local CIC and UNSW CSVs and commit sanitized audit summaries (no raw IP addresses).
 - [ ] Resolve every unmapped label intentionally; document every label merge/drop.
 - [ ] Verify source IP, destination IP, timestamp, flow ID, and attempted-label fields on the chosen release.
 - [ ] Inspect duplicate rates per file and across files.
@@ -133,3 +137,21 @@ This file is the source of truth for implementation status. Check an item only w
 4. Every metric must state its unit (flow, episode, incident/window) and split protocol.
 5. Keep synthetic-data tests clearly separated from real-dataset results.
 6. Do not merge a PR based only on a successful import or notebook execution.
+
+
+## Dataset adapter milestone (branch: feat/dataset-adapters-and-contracts)
+
+Implemented in code and covered by synthetic adapter tests:
+- CIC-IDS2017 and UNSW-NB15 adapter interfaces and dataset profiles.
+- Dataset-specific audit/build CLI selection via --dataset.
+- UNSW source binary label preservation and category conflict/unmapped flags.
+- Explicit OtherAttack fallback for positive UNSW records with unknown/missing attack categories.
+- Mixed numeric/categorical preprocessing with training-only one-hot fitting.
+
+Not yet implemented or validated:
+- Real local CIC/UNSW dataset provenance, schema validation, and audit results.
+- Bounded-memory chunked ingestion; current CSV builder is still full-frame.
+- Cross-dataset semantic feature contract and CIC↔UNSW transfer experiments.
+- SVM (RBF), XGBoost, Precision metric in benchmark output.
+- Final training/export/registry/reload prediction parity.
+- The full master ML development notebook.
