@@ -33,7 +33,7 @@ def test_real_mode_gate_passes_on_original_cic_with_proven_12h_rule(tmp_path, mo
         "b,10.0.0.1,5,10.0.0.2,80,7/7/2017 3:56,10,DDoS",
         "c,10.0.0.9,5,10.0.0.2,80,7/7/2017 4:10,10,BENIGN",
     ]
-    (tmp_path / "Thursday-WorkingHours.csv").write_bytes(("\\n".join(rows) + "\\n").encode("cp1252"))
+    (tmp_path / "Thursday-WorkingHours.csv").write_bytes(("\n".join(rows) + "\n").encode("cp1252"))
     nbclient, nb, client = _run_through_gate(
         tmp_path, monkeypatch, rule={"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}
     )
