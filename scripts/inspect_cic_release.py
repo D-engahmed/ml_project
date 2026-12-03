@@ -265,7 +265,7 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
             "last_timestamp_raw": None, "blank_timestamps": 0, "invalid_timestamps": 0, "invalid_reasons": {},
             "timestamp_shapes": {"iso": 0, "slash": 0, "unrecognised": 0}, "valid_timestamps": 0,
             "slash_order_counts": {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}, "max_hour_token": -1,
-            "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}}
+            "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}, "min_hour_token": -1}
     filename_day = filename_weekday(path.name)
     info["data_rows"] = 0
     info["empty_records"] = 0
@@ -387,7 +387,7 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
                  "invalid_timestamps": invalid_ts, "invalid_reasons": {k: v for k, v in reasons.items() if v},
                  "valid_timestamps": valid_ts, "timestamp_shapes": shapes, "slash_order_counts": order,
                  "max_hour_token": max_hour,
-                 "min_hour_token": min((int(v) for v in labels.values() for v in v["hours"]), default=-1),
+                 "min_hour_token": min((hour for label_data in labels.values() for hour in label_data["hours"]), default=-1),
                  "date_format": ("mixed" if shapes["iso"] and shapes["slash"] else "iso" if shapes["iso"]
                                  else "slash" if shapes["slash"] else "unknown"),
                  "first_date_tokens": sorted(date_tokens["t1"]), "second_date_tokens": sorted(date_tokens["t2"]),
