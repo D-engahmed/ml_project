@@ -250,6 +250,33 @@ def test_blank_and_invalid_timestamps_are_separated_and_both_block(tmp_path):
     assert not v["clean"] and any("blank timestamp" in p for p in v["problems"]) and any("invalid timestamp" in p for p in v["problems"])
 
 
+def test_comma_only_records_are_counted_separately_and_not_as_missing_timestamp_flows(tmp_path):
+    empty_record = ",".join([""] * len(HEAD_ORIG.split(",")))
+    write(tmp_path / "Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv", [
+        "a,10.0.0.1,5,10.0.0.2,80,6/7/2017 9:15,1,1,1,Web Attack – Brute Force",
+        empty_record,
+    ])
+    f = mod.inspect_file(tmp_path / "Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv")
+    assert f["rows"] == f["records_total"] == 2 and f["reconciled"]
+    assert f["data_rows"] == 1 and f["empty_records"] == 1
+    assert f["blank_timestamps"] == 0 and f["valid_timestamps"] == 1
+    v = run(tmp_path)
+    assert v["empty_records_total"] == 1
+    assert not any("blank timestamp" in p for p in v["problems"])
+
+
+def test_canonical_workinghours_filenames_resolve_ambiguous_slash_date_order(tmp_path):
+    days = [("Monday", 3), ("Tuesday", 4), ("Wednesday", 5), ("Thursday", 6), ("Friday", 7)]
+    for weekday, day in days:
+        write(
+            tmp_path / f"{weekday}-WorkingHours.csv",
+            [f"f,10.0.0.1,5,10.0.0.2,80,{day}/7/2017 9:15,1,1,1,BENIGN"],
+        )
+    v = run(tmp_path)
+    assert v["date_order_status"] == "DAY_FIRST"
+    assert "filename weekday" in v["date_order"]
+
+
 # ---- adapter contract parity -----------------------------------------------------------------------
 HEADER_CORPUS = [
     "Flow ID, Source IP, Source Port, Destination IP, Destination Port, Timestamp, Label",          # original
