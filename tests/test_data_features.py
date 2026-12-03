@@ -53,6 +53,21 @@ def test_clean_frame_excludes_only_fully_empty_records_and_keeps_the_count(raw, 
     assert cleaned.attrs["empty_records_excluded"] == 1
 
 
+def test_clean_frame_applies_the_declared_cic_timestamp_rule(raw, cfg):
+    configured = {
+        **cfg,
+        "dataset": {"timestamp": {"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}},
+    }
+    sample = raw.iloc[:2].copy()
+    sample["Timestamp"] = ["6/7/2017 3:56", "6/7/2017 9:20"]
+    sample["Label"] = ["DDoS", "BENIGN"]
+    cleaned = clean_frame(sample, configured)
+    assert cleaned["timestamp"].tolist() == [
+        pd.Timestamp("2017-07-06 15:56:00"),
+        pd.Timestamp("2017-07-06 09:20:00"),
+    ]
+
+
 def test_clean_frame_refuses_to_drop_nonempty_rows_with_missing_timestamp(raw, cfg):
     bad = raw.copy()
     bad.loc[bad.index[0], "Timestamp"] = pd.NaT
