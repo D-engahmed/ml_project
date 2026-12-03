@@ -3,7 +3,15 @@ dataset:
   id: cic_ids2017
   adapter: cic_ids2017
   description: CICFlowMeter-derived network flow records.
-  timestamp_format: native
+  # Original CIC-IDS2017 export: canonical WorkingHours filenames provide weekday metadata
+  # to resolve otherwise ambiguous d/m/Y dates. The Inspector verifies that evidence.
+  # Afternoon source hours are stored without AM/PM: tokens 1..7 are shifted by +12;
+  # tokens 8..12 remain unchanged. The loader applies this explicit rule and proves it
+  # with behavioral canaries; the published schedule is not used to infer the rule.
+  timestamp:
+    dayfirst: true
+    clock: 12h_repair
+    pm_before_hour: 8
 
 columns:
   required_meta: [src_ip, dst_ip, timestamp, label]
