@@ -1,20 +1,14 @@
-"""Timestamp rule contract and the gate that refuses to trust it until it is proven.
+"""Timestamp rules and a behavioral gate proving that the loader applies them.
 
-Phase A scope: VALIDATE a rule and PROVE that a loader consumes it. No loader parses with this
-rule yet, so every real gate that needs a rule stays closed. Nothing here converts a real timestamp.
+The clock convention is a declared profile decision, not inferred from the schedule. The
+published attack schedule is approximate, unverified, and has no time zone; it can veto a
+contradictory rule but cannot establish one. Canonical CIC WorkingHours filename weekdays
+provide independent evidence for interpreting ambiguous slash dates.
 
-The clock convention is a DECLARED, documented decision (`clock` in the dataset profile), never an inference. Evidence
-from the data (hour values, the published schedule) can only CONTRADICT a declaration, not replace it: the schedule is
-approximate, unverified and names no time zone, so a match proves nothing about the convention. ISO dates need the
-declaration too: they settle day/month order and say nothing about 12-hour vs 24-hour hours.
-
-Why a behavioural proof and not a flag: a Boolean saying "the loader handles timestamps" can be
-stale or set by mistake. Instead the gate hands the consumer a few strings whose calendar meaning is
-unambiguous under the rule, and compares what comes back. A missing method, an exception or a wrong
-answer keeps the gate closed.
-
-The `12h_repair` clock is accepted by the schema but has NO canary yet: its semantics are decided
-only after the inspector verdict on the real files (phase D), so the gate stays closed for it.
+A rule opens the gate only when the production loader transforms canary values into the
+exact expected timestamps. The original CIC 12-hour canary verifies the explicit rule that
+source hour tokens 1..7 receive +12 hours and tokens 8..12 remain unchanged. Real-data
+inspection and audit must still confirm the rule against the selected files.
 """
 from __future__ import annotations
 
