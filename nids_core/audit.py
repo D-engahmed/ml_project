@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
+from .datasets.records import fully_empty_record_mask
 from .datasets.timestamps import analyse_timestamps
 from .schema import (
     UNMAPPED,
@@ -56,11 +57,20 @@ def _timestamp_gate_info(column: pd.Series) -> dict:
 
 
 def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict:
-    """Audit one file and fold its counts into the shared state."""
+    """Audit one file, counting structurally empty records separately from incomplete flows."""
+    source_rows = len(raw)
+    empty_mask = fully_empty_record_mask(raw)
+    empty_records = int(empty_mask.sum())
+    raw = raw.loc[~empty_mask].copy()
     df = adapter.normalize(raw) if adapter is not None else normalize_columns(raw)
     required = cfg["columns"]["required_meta"]
     missing = [column for column in required if column not in df.columns]
-    info: dict = {"rows": int(len(df)), "missing_required": missing}
+    info: dict = {
+        "rows": int(source_rows),
+        "data_rows": int(len(df)),
+        "empty_records_excluded": empty_records,
+        "missing_required": missing,
+    }
     if "label" not in df.columns:
         return info
 
@@ -171,8 +181,16 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     if duplicates and max(duplicates) > 0.05:
         warnings.append(f"Duplicate flows up to {max(duplicates):.1%} in a file. Deduplicate before splitting.")
 
+    structural_empty_total = sum(file.get("empty_records_excluded", 0) for file in files.values())
+    if structural_empty_total:
+        warnings.append(
+            f"{structural_empty_total:,} structurally empty record(s) excluded (all fields null/whitespace); "
+            "counted separately and not treated as flows with missing timestamps."
+        )
+
     return {
         "dataset_id": cfg.get("dataset", {}).get("id", "cic_ids2017"),
+        "structural_empty_records_excluded": structural_empty_total,
         "gate_columns_ok": not missing_any,
         "gate_timestamps_ok": unparsed == 0,
         "timestamp_unparsed_total": unparsed,
@@ -201,7 +219,8 @@ def format_report(report: dict) -> str:
     out += ["", "Per file:"]
     for name, details in report["files"].items():
         out.append(
-            f"  {name}: rows={details['rows']:,} dup={details.get('duplicate_share', 0):.1%} "
+            f"  {name}: rows={details['rows']:,} data_rows={details.get('data_rows', details['rows']):,} "
+            f"empty_records={details.get('empty_records_excluded', 0):,} dup={details.get('duplicate_share', 0):.1%} "
             f"inf={details.get('inf_values', 0)} nan_rows={details.get('rows_with_nan', 0)} "
             f"span={details.get('time_min', '?')} .. {details.get('time_max', '?')}"
         )
