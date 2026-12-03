@@ -86,7 +86,9 @@ def _run_through_gate(tmp_path, monkeypatch, rule=None):
     nb = nbformat.read(NB, as_version=4)
     last = max(i for i, c in enumerate(nb.cells) if c.cell_type == "code" and "TIME / FORMAT GATE FAILED" in c.source)
     nb.cells = nb.cells[: last + 1]
-    if rule is not None:
+    if rule is None:
+        nb.cells.insert(last, nbformat.v4.new_code_cell('CFG.setdefault("dataset", {}).pop("timestamp", None)'))
+    else:
         nb.cells.insert(last, nbformat.v4.new_code_cell(f'CFG.setdefault("dataset", {{}})["timestamp"] = {rule!r}'))
     client = nbclient.NotebookClient(nb, timeout=300, kernel_name="python3", resources={"metadata": {"path": str(NB.parent)}})
     return nbclient, nb, client
