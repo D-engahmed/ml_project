@@ -155,6 +155,11 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     rule = gate.rule if gate.is_open else None
     if clock in CONTRADICTED_CLOCKS:
         problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
+    elif clock == "12H_SUSPECTED" and (rule is None or rule.clock != "12h_repair"):
+        problems.append(
+            f"clock is 12H_SUSPECTED: {verdict.get('clock', 'no detail')}; "
+            "a canary-proven clock: 12h_repair rule is required"
+        )
     elif clock not in ("12H_SUSPECTED", "24H_PLAUSIBLE", "UNDETERMINED"):
         problems.append(f"clock status is {clock!r}: the inspector verdict is missing or unrecognised")
 
