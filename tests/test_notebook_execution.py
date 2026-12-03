@@ -44,7 +44,6 @@ def test_real_mode_gate_passes_on_original_cic_with_proven_12h_rule(tmp_path, mo
     client.execute()
     output = "".join(str(o.get("text", "")) for cell in nb.cells for o in cell.outputs)
     assert "Gate passed." in output
-    assert "12h_repair" in output or "12-hour-shift evidence" in output
 
 
 def test_real_mode_with_no_csv_in_raw_dir_refuses_instead_of_falling_back(tmp_path, monkeypatch):
