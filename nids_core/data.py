@@ -12,6 +12,9 @@ import numpy as np
 import pandas as pd
 
 from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
+from .datasets.records import fully_empty_record_mask
+from .datasets.timestamp_rule import TimestampRule, TimestampRuleError, parse_timestamp_rule
+from .datasets.timestamps import analyse_timestamps
 from .schema import (
     UNMAPPED,
     add_label_columns,
@@ -25,19 +28,86 @@ from .schema import (
 from .splits import assign_episodes
 
 
+def apply_timestamp_rule(values: pd.Series, rule: TimestampRule) -> pd.Series:
+    """Parse CIC timestamp text using an explicit, canary-tested dataset rule.
+
+    For the original CIC export, pm_before_hour=8 means source hour tokens 1..7
+    represent afternoon times and receive +12 hours; tokens 8..12 remain unchanged.
+    """
+    if not isinstance(rule, TimestampRule):
+        raise TypeError("rule must be a parsed TimestampRule")
+
+    raw = pd.Series(values, copy=False).astype("string").str.strip()
+    analysed = analyse_timestamps(raw)
+    blank = analysed["kind"].eq("blank")
+    invalid = ~analysed["valid"] & ~blank
+    if invalid.any():
+        examples = raw.loc[invalid].head(5).tolist()
+        raise TimestampRuleError(
+            f"{int(invalid.sum())} invalid timestamp value(s); examples={examples}"
+        )
+
+    kinds = set(analysed.loc[~blank, "kind"].unique())
+    if "slash" in kinds and rule.dayfirst is None:
+        raise TimestampRuleError("slash-style timestamps require dayfirst=True or dayfirst=False")
+    unsupported = kinds - {"iso", "slash"}
+    if unsupported:
+        raise TimestampRuleError(f"unsupported timestamp kinds: {sorted(unsupported)}")
+
+    parsed = pd.to_datetime(
+        raw,
+        format="mixed",
+        dayfirst=bool(rule.dayfirst),
+        errors="coerce",
+    )
+    failed = ~blank & parsed.isna()
+    if failed.any():
+        examples = raw.loc[failed].head(5).tolist()
+        raise TimestampRuleError(
+            f"{int(failed.sum())} timestamp value(s) could not be parsed; examples={examples}"
+        )
+
+    if rule.clock == "12h_repair":
+        hours = analysed["hour"]
+        outside = ~blank & ((hours < 1) | (hours > 12))
+        if outside.any():
+            examples = raw.loc[outside].head(5).tolist()
+            raise TimestampRuleError(
+                f"12h_repair accepts source hour tokens 1-12 only; examples outside that range={examples}"
+            )
+        pm = ~blank & hours.between(1, rule.pm_before_hour - 1)
+        parsed.loc[pm] = parsed.loc[pm] + pd.Timedelta(hours=12)
+
+    return parsed
+
+
 def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
     """Normalize one source frame, apply labels, and prepare numeric features.
 
     Categorical features are preserved in the canonical frame and encoded by
     the train-fitted OneHotEncoder inside Preprocessor.
     """
+    empty_mask = fully_empty_record_mask(raw)
+    empty_count = int(empty_mask.sum())
+    raw = raw.loc[~empty_mask].copy()
     df = adapter.normalize(raw) if adapter is not None else normalize_columns(raw)
     missing = [c for c in cfg["columns"]["required_meta"] if c not in df.columns]
     if missing:
         raise ValueError(f"required columns missing: {missing}")
     df, _ = coerce_numeric(df, cfg)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    df = df.loc[df["timestamp"].notna()].reset_index(drop=True)
+    timestamp_rule_config = cfg.get("dataset", {}).get("timestamp")
+    if timestamp_rule_config is not None:
+        rule = parse_timestamp_rule(timestamp_rule_config)
+        df["timestamp"] = apply_timestamp_rule(df["timestamp"], rule)
+    else:
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+
+    missing_timestamps = df["timestamp"].isna()
+    if missing_timestamps.any():
+        raise ValueError(
+            f"{int(missing_timestamps.sum())} non-empty row(s) have blank or invalid timestamps; "
+            "default allowed timestamp row loss is zero. Inspect and quarantine these rows explicitly."
+        )
     df = add_label_columns(df, cfg)
     if (df["family"] == UNMAPPED).any():
         bad = sorted(df.loc[df["family"] == UNMAPPED, "base_label"].unique())
@@ -47,6 +117,7 @@ def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
     duplicate_features = feature_columns(df, cfg)
     key = pd.util.hash_pandas_object(df[duplicate_features + ["family"]], index=False)
     df["is_duplicate"] = key.duplicated().to_numpy()
+    df.attrs["empty_records_excluded"] = empty_count
     return df
 
 
@@ -57,15 +128,19 @@ def read_csvs(paths: list[str], cfg: dict, nrows: int | None = None, adapter=Non
     Parquet ingestion is planned separately; this is not yet a bounded-memory loader.
     """
     frames = []
+    empty_records_by_file = {}
     for path in paths:
         raw = pd.read_csv(path, nrows=nrows, low_memory=False, skipinitialspace=True)
-        frames.append(clean_frame(raw, cfg, adapter=adapter))
+        frame = clean_frame(raw, cfg, adapter=adapter)
+        frames.append(frame)
+        empty_records_by_file[Path(path).name] = int(frame.attrs.get("empty_records_excluded", 0))
     if not frames:
         raise ValueError("No CSV files were supplied.")
     df = pd.concat(frames, ignore_index=True)
     # Duplicates must be judged across files, so recompute on the full frame.
     duplicate_features = feature_columns(df, cfg)
     df["is_duplicate"] = pd.util.hash_pandas_object(df[duplicate_features + ["family"]], index=False).duplicated().to_numpy()
+    df.attrs["empty_records_excluded_by_file"] = empty_records_by_file
     return df.sort_values("timestamp", kind="stable").reset_index(drop=True)
 
 
@@ -89,13 +164,20 @@ def build_dataset(
     nrows: int | None = None,
     adapter=None,
 ) -> pd.DataFrame:
-    df = add_episodes(read_csvs(paths, cfg, nrows, adapter=adapter), cfg)
+    source_df = read_csvs(paths, cfg, nrows, adapter=adapter)
+    empty_records_by_file = dict(source_df.attrs.get("empty_records_excluded_by_file", {}))
+    df = add_episodes(source_df, cfg)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out / "flows.parquet", index=False)
     manifest = {
         "dataset_id": cfg.get("dataset", {}).get("id", "cic_ids2017"),
         "rows": int(len(df)),
+        "structurally_empty_records_excluded": {
+            "total": int(sum(empty_records_by_file.values())),
+            "by_file": empty_records_by_file,
+            "definition": "all fields null or whitespace; not a flow and not counted as timestamp loss",
+        },
         "duplicate_rows": int(df["is_duplicate"].sum()),
         "family_counts": df["family"].value_counts().to_dict(),
         "episodes": int(df["episode"].nunique()),
