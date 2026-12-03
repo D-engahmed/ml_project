@@ -27,13 +27,17 @@ def test_notebook_01_runs_in_demo_mode_and_produces_figures(monkeypatch):
 def test_real_mode_gate_passes_on_original_cic_with_proven_12h_rule(tmp_path, monkeypatch):
     """Canonical filename weekday plus the production loader canary prove the original CIC rule."""
     head = "Flow ID, Source IP, Source Port, Destination IP, Destination Port, Timestamp, Flow Duration, Label"
-    rows = [
+    thursday_rows = [
         head,
         "a,10.0.0.1,5,10.0.0.2,80,6/7/2017 9:15,10,Web Attack – Brute Force",
+    ]
+    friday_rows = [
+        head,
         "b,10.0.0.1,5,10.0.0.2,80,7/7/2017 3:56,10,DDoS",
         "c,10.0.0.9,5,10.0.0.2,80,7/7/2017 4:10,10,BENIGN",
     ]
-    (tmp_path / "Thursday-WorkingHours.csv").write_bytes(("\n".join(rows) + "\n").encode("cp1252"))
+    (tmp_path / "Thursday-WorkingHours.csv").write_bytes(("\n".join(thursday_rows) + "\n").encode("cp1252"))
+    (tmp_path / "Friday-WorkingHours.csv").write_text("\n".join(friday_rows) + "\n", encoding="utf-8")
     nbclient, nb, client = _run_through_gate(
         tmp_path, monkeypatch, rule={"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}
     )
