@@ -91,6 +91,8 @@ def analyse_timestamps(series: pd.Series) -> pd.DataFrame:
     out["date_ok"] = shaped & np.where(iso_arr, iso_ok, df_ok | mf_ok)
     out["valid"] = out["time_ok"] & out["date_ok"]
     out["wd_mask"] = np.where(shaped, np.where(iso_arr, wd_iso, wd_df | wd_mf), 0).astype(int)
+    out["wd_dayfirst"] = np.where((~iso_arr) & shaped, wd_df, 0).astype(int)
+    out["wd_monthfirst"] = np.where((~iso_arr) & shaped, wd_mf, 0).astype(int)
     out["minute_of_day"] = np.where(time_ok, hour * 60 + minute, np.nan)
     out["tok1"], out["tok2"] = np.where(shaped & ~iso_arr, a, np.nan), np.where(shaped & ~iso_arr, b, np.nan)
     out["r_hour"] = shaped & ~((hour >= 0) & (hour <= 23))
