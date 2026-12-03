@@ -164,7 +164,7 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
         problems.append(f"clock status is {clock!r}: the inspector verdict is missing or unrecognised")
 
     if rule is None:
-        problems.append("clock convention is not established: a declared timestamp rule must pass the loader canary")
+        problems.append("clock convention is not established: a declared timestamp rule must pass the loader canary; schedule plausibility is not authoritative")
     elif rule.clock == "24h":
         if clock == "12H_SUSPECTED":
             problems.append("the inspector suspects a 12-hour source clock but the profile declares clock: 24h")
