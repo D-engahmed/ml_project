@@ -68,7 +68,15 @@ class TimestampRuleConsumer(Protocol):
 # Calendar facts that hold under the rule, independent of any repair design.
 _CANARIES: dict[tuple[bool, str], tuple[list[str], list[str]]] = {
     (True, "24h"): (["3/7/2017 9:00", "7/7/2017 15:56"], ["2017-07-03 09:00:00", "2017-07-07 15:56:00"]),
-    (False, "24h"): (["7/3/2017 9:00", "7/7/2017 15:56"], ["2017-07-03 09:00:00", "2017-07-07 15:56:00"]),
+    (False, "24h"): (["7/3/2017 9:00", "7/7/2017 15:56"], ["2017-07-03 9:00:00", "2017-07-07 15:56:00"]),
+    (True, "12h_repair"): (
+        ["6/7/2017 3:56", "7/7/2017 4:10", "4/7/2017 9:20", "5/7/2017 12:30"],
+        ["2017-07-06 15:56:00", "2017-07-07 16:10:00", "2017-07-04 09:20:00", "2017-07-05 12:30:00"],
+    ),
+    (False, "12h_repair"): (
+        ["7/6/2017 3:56", "7/7/2017 4:10", "7/4/2017 9:20", "7/5/2017 12:30"],
+        ["2017-07-06 15:56:00", "2017-07-07 16:10:00", "2017-07-04 09:20:00", "2017-07-05 12:30:00"],
+    ),
 }
 
 
@@ -127,35 +135,44 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
     return GateResult(True, [], rule)
 
 
-CONTRADICTED_CLOCKS = ("INVALID", "CONFLICT", "12H_SUSPECTED")
+CONTRADICTED_CLOCKS = ("INVALID", "CONFLICT")
 
 
 def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
-    """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
+    """Block on invalid data, contradictory evidence, or an unproven loader rule.
 
-    * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block.
-    * The clock convention must be DECLARED: a valid rule with clock '24h' in the profile that the loader demonstrably
-      applies. Schedule agreement never establishes it (the schedule is approximate, unverified, has no time zone).
-    * The schedule can only VETO: INVALID, CONFLICT (mixed or contradictory) and 12H_SUSPECTED block even with a
-      declaration. Inconclusive evidence (UNDETERMINED: no afternoon label, wrong weekday, partial, offset, approximate
-      window) is not proof against a declared convention and does not block; it is reported by `time_gate_notes`.
-    * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it; CONFLICT and UNKNOWN always block;
-      hard evidence that contradicts the rule blocks.
+    A clean 12H_SUSPECTED verdict may pass only with a declared 12h_repair rule whose
+    loader canary passes. 24H_PLAUSIBLE or UNDETERMINED may pass with a declared 24h rule.
+    The published schedule never establishes either convention; it can only veto.
     """
-    problems = list(verdict.get("problems", []))             # release not clean, columns, malformed rows, invalid timestamps
-    problems += gate.reasons                                 # no valid rule, or the loader does not apply it
+    problems = list(verdict.get("problems", []))
+    problems += gate.reasons
     invalid = verdict.get("invalid_timestamps_total", 0)
     if invalid and not any("invalid timestamp" in p for p in problems):
         problems.append(f"{invalid} invalid timestamp(s)")
+
     clock = verdict.get("clock_status")
     rule = gate.rule if gate.is_open else None
     if clock in CONTRADICTED_CLOCKS:
         problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
-    elif clock not in ("24H_PLAUSIBLE", "UNDETERMINED"):
+    elif clock not in ("12H_SUSPECTED", "24H_PLAUSIBLE", "UNDETERMINED"):
         problems.append(f"clock status is {clock!r}: the inspector verdict is missing or unrecognised")
-    if rule is None or rule.clock != "24h":
-        problems.append("clock convention is not established: it needs a declared timestamp rule with clock: 24h; "
-                        "schedule plausibility is not authoritative (approximate, unverified, no time zone)")
+
+    if rule is None:
+        problems.append("clock convention is not established: a declared timestamp rule must pass the loader canary")
+    elif rule.clock == "24h":
+        if clock == "12H_SUSPECTED":
+            problems.append("the inspector suspects a 12-hour source clock but the profile declares clock: 24h")
+    elif rule.clock == "12h_repair":
+        if clock != "12H_SUSPECTED":
+            problems.append(f"clock: 12h_repair requires 12H_SUSPECTED inspector evidence, not {clock!r}")
+        minimum = verdict.get("min_hour_token_overall")
+        maximum = verdict.get("max_hour_token_overall")
+        if minimum is None or minimum < 1:
+            problems.append(f"12h_repair requires source hour tokens 1-12; observed minimum hour is {minimum!r}")
+        if maximum is None or maximum > 12:
+            problems.append(f"12h_repair requires source hour tokens 1-12; observed maximum hour is {maximum!r}")
+
     order = verdict.get("date_order_status")
     if order == "AMBIGUOUS" and (rule is None or rule.dayfirst is None):
         problems.append(f"date order is AMBIGUOUS and no proven explicit rule settles it: {verdict.get('date_order', 'no detail')}")
