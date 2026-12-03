@@ -84,11 +84,25 @@ def _load_normalizer():
 canonical_header, NORMALIZER = _load_normalizer()
 
 try:   # the ONE timestamp validator, shared with nids_core.audit; the inspector must run from a checkout of the repo
+    from nids_core.datasets.records import fully_empty_record_mask
     from nids_core.datasets.schedule import ScheduleError, validate_schedule
     from nids_core.datasets.timestamps import analyse_timestamps, weekday_bit
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(f"Run this script from a checkout of the repository (nids_core must be importable): {exc}") from exc
 REQUIRED = ("timestamp", "label", "src_ip", "dst_ip")     # == CICIDS2017Adapter.required_columns (tested)
+
+
+_WEEKDAY_PREFIX = re.compile(
+    r"^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)-WorkingHours(?:[-.]|$)",
+    re.IGNORECASE,
+)
+
+
+def filename_weekday(filename: str) -> str | None:
+    """Read a weekday only from the canonical '<Weekday>-WorkingHours' filename prefix."""
+    match = _WEEKDAY_PREFIX.match(Path(filename).name)
+    return match.group(1).capitalize() if match else None
+
 
 
 def normalize_label(label: str) -> str:
@@ -252,6 +266,14 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
             "timestamp_shapes": {"iso": 0, "slash": 0, "unrecognised": 0}, "valid_timestamps": 0,
             "slash_order_counts": {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}, "max_hour_token": -1,
             "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}}
+    filename_day = filename_weekday(path.name)
+    info["data_rows"] = 0
+    info["empty_records"] = 0
+    info["filename_weekday"] = filename_day
+    info["filename_weekday_evidence"] = {
+        "dayfirst_matches": 0, "dayfirst_mismatches": 0,
+        "monthfirst_matches": 0, "monthfirst_mismatches": 0,
+    }
     try:
         enc = encoding or detect_encoding(path)
         info["encoding"] = enc
@@ -293,9 +315,13 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
                 ts_col = find_column(chunk.columns, "timestamp")
                 label_col = find_column(chunk.columns, "label")
             info["rows"] += len(chunk)
-            if ts_col is None or label_col is None:
+            empty_rows = fully_empty_record_mask(chunk)
+            info["empty_records"] += int(empty_rows.sum())
+            data = chunk.loc[~empty_rows]
+            info["data_rows"] += len(data)
+            if ts_col is None or label_col is None or data.empty:
                 continue
-            ts = chunk[ts_col].astype("string")
+            ts = data[ts_col].astype("string")
             if first_raw is None and len(ts):
                 first_raw = str(ts.iloc[0])
             if len(ts):
@@ -325,7 +351,18 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
                 order["both"] += int(both.sum())
                 date_tokens["t1"] |= set(an.loc[both, "tok1"].astype(int))
                 date_tokens["t2"] |= set(an.loc[both, "tok2"].astype(int))
-            lab = chunk[label_col].astype("string").str.strip()
+            if filename_day is not None:
+                ambiguous_slash = good & (an["kind"] == "slash") & an["date_dayfirst"] & an["date_monthfirst"]
+                expected_weekday = weekday_bit(filename_day)
+                evidence = info["filename_weekday_evidence"]
+                day_match = ambiguous_slash & (an["wd_dayfirst"] == expected_weekday)
+                month_match = ambiguous_slash & (an["wd_monthfirst"] == expected_weekday)
+                evidence["dayfirst_matches"] += int(day_match.sum())
+                evidence["dayfirst_mismatches"] += int((ambiguous_slash & ~day_match).sum())
+                evidence["monthfirst_matches"] += int(month_match.sum())
+                evidence["monthfirst_mismatches"] += int((ambiguous_slash & ~month_match).sum())
+
+            lab = data[label_col].astype("string").str.strip()
             frame = pd.DataFrame({"lab": lab, "h": an["hour"].where(good), "wd": an["wd_mask"].where(good),
                                   "mod": an["minute_of_day"].where(good)})
             for name, g in frame.groupby("lab", dropna=False):
@@ -350,6 +387,7 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
                  "invalid_timestamps": invalid_ts, "invalid_reasons": {k: v for k, v in reasons.items() if v},
                  "valid_timestamps": valid_ts, "timestamp_shapes": shapes, "slash_order_counts": order,
                  "max_hour_token": max_hour,
+                 "min_hour_token": min((int(v) for v in labels.values() for v in v["hours"]), default=-1),
                  "date_format": ("mixed" if shapes["iso"] and shapes["slash"] else "iso" if shapes["iso"]
                                  else "slash" if shapes["slash"] else "unknown"),
                  "first_date_tokens": sorted(date_tokens["t1"]), "second_date_tokens": sorted(date_tokens["t2"]),
@@ -382,6 +420,24 @@ def date_order(files: list[dict]) -> tuple[str, str, str | None]:
         return "DAY_FIRST", f"DAY-first (d/m/Y): {df} value(s) are real calendar dates only when read day-first", None
     if mf:
         return "MONTH_FIRST", f"month-first (m/d/Y): {mf} value(s) are real calendar dates only when read month-first", None
+    weekday_files = [f for f in slash if f.get("filename_weekday")]
+    df_match = sum(f["filename_weekday_evidence"]["dayfirst_matches"] for f in weekday_files)
+    df_miss = sum(f["filename_weekday_evidence"]["dayfirst_mismatches"] for f in weekday_files)
+    mf_match = sum(f["filename_weekday_evidence"]["monthfirst_matches"] for f in weekday_files)
+    mf_miss = sum(f["filename_weekday_evidence"]["monthfirst_mismatches"] for f in weekday_files)
+    # Canonical CIC filenames encode the capture weekday. Use that independent metadata only
+    # when one candidate order matches every ambiguous date and the alternative contradicts at least one.
+    if df_match and df_miss == 0 and mf_miss > 0:
+        return "DAY_FIRST", (
+            f"DAY-first (d/m/Y): {df_match:,} ambiguous-date row(s) match their canonical WorkingHours "
+            f"filename weekday; month-first has {mf_miss:,} weekday mismatch(es)"
+        ), None
+    if mf_match and mf_miss == 0 and df_miss > 0:
+        return "MONTH_FIRST", (
+            f"MONTH-first (m/d/Y): {mf_match:,} ambiguous-date row(s) match their canonical WorkingHours "
+            f"filename weekday; day-first has {df_miss:,} weekday mismatch(es)"
+        ), None
+
     t1 = set().union(*[set(f["first_date_tokens"]) for f in slash])
     t2 = set().union(*[set(f["second_date_tokens"]) for f in slash])
     hint = None
@@ -550,7 +606,7 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
                             "(a value counts once, whole string validated)")
         if f["blank_timestamps"]:
             problems.append(f"{f['file']}: {f['blank_timestamps']} blank timestamp(s); default allowed row loss is zero")
-        if f["valid_timestamps"] == 0 and f["rows"] and not f["missing_required"]:
+        if f["valid_timestamps"] == 0 and f["data_rows"] and not f["missing_required"]:
             problems.append(f"{f['file']}: no valid timestamp in any row")
     open_questions = []
     if order_status in ("AMBIGUOUS", "CONFLICT", "UNKNOWN"):
@@ -561,6 +617,12 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
             "clock_status": clk_status, "clock": clk_text, "clock_evidence_by_label": clk_labels,
             "invalid_timestamps_total": sum(f["invalid_timestamps"] for f in files),
             "blank_timestamps_total": sum(f["blank_timestamps"] for f in files),
+            "empty_records_total": sum(f.get("empty_records", 0) for f in files),
+            "total_data_rows": sum(f.get("data_rows", f["rows"]) for f in files),
+            "min_hour_token_overall": min(
+                (f.get("min_hour_token", -1) for f in files if f.get("min_hour_token", -1) >= 0),
+                default=-1,
+            ),
             "max_hour_token_overall": max((f.get("max_hour_token", -1) for f in files), default=-1),
             "release_basis": "inferred signature (header style, Attempted Category, date style); not verified against downloaded files or provenance",
             "header_normalizer": NORMALIZER,
@@ -614,9 +676,13 @@ def main(argv=None) -> int:
         print(f"    header: ip_style={f['ip_header_style']}, attempted_category={f['has_attempted_category']}, "
               f"flow_id={f['has_flow_id']}, missing_required={f['missing_required'] or 'none'}, "
               f"dup_headers={f['duplicate_header_names'] or 'none'}")
-        print(f"    dates: format={f['date_format']}, valid={f['valid_timestamps']:,}, max_hour={f['max_hour_token']}, "
-              f"first_ts={f['first_timestamp_raw']!r}, blank={f['blank_timestamps']}, invalid={f['invalid_timestamps']} {f['invalid_reasons']}, "
+        print(f"    dates: format={f['date_format']}, valid={f['valid_timestamps']:,}, "
+              f"hour_range={f['min_hour_token']}-{f['max_hour_token']}, "
+              f"first_ts={f['first_timestamp_raw']!r}, blank_data_rows={f['blank_timestamps']}, "
+              f"empty_records={f['empty_records']:,}, invalid={f['invalid_timestamps']} {f['invalid_reasons']}, "
               f"slash_order={f['slash_order_counts']}")
+        if f["filename_weekday"]:
+            print(f"    filename weekday evidence: {f['filename_weekday']} {f['filename_weekday_evidence']}")
         print(f"    integrity: records={f['records_total']:,} parsed={f['rows']:,} delta={f['record_count_delta']:+d} reconciled={f['reconciled']}, "
               f"overlong={f['malformed_records']} (first line {f['first_malformed_line']}), short={f['short_records']}, "
               f"not_returned_by_pandas={f['records_not_returned_by_pandas']}, blank_lines={f['blank_lines']}, parse_error={f['parse_error'] or 'none'}")
