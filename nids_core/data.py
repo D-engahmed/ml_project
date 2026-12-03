@@ -68,6 +68,8 @@ def apply_timestamp_rule(values: pd.Series, rule: TimestampRule) -> pd.Series:
         )
 
     if rule.clock == "12h_repair":
+        if kinds != {"slash"}:
+            raise TimestampRuleError("12h_repair is valid only for the original slash-style CIC timestamp format")
         hours = analysed["hour"]
         outside = ~blank & ((hours < 1) | (hours > 12))
         if outside.any():
