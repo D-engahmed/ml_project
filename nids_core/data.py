@@ -142,8 +142,9 @@ def read_csvs(paths: list[str], cfg: dict, nrows: int | None = None, adapter=Non
     # Duplicates must be judged across files, so recompute on the full frame.
     duplicate_features = feature_columns(df, cfg)
     df["is_duplicate"] = pd.util.hash_pandas_object(df[duplicate_features + ["family"]], index=False).duplicated().to_numpy()
-    df.attrs["empty_records_excluded_by_file"] = empty_records_by_file
-    return df.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    result = df.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    result.attrs["empty_records_excluded_by_file"] = empty_records_by_file
+    return result
 
 
 def add_episodes(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
