@@ -400,12 +400,12 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
 
 
 def date_order(files: list[dict]) -> tuple[str, str, str | None]:
-    """(status, text, hint). Slash dates are never resolved by guesswork.
+    """(status, text, hint). Slash dates are never resolved by an uncorroborated heuristic.
 
-    DAY_FIRST / MONTH_FIRST need HARD evidence: some value is a real calendar date in only one reading (e.g. 13/7/2017).
-    CONFLICT: hard evidence for both readings. AMBIGUOUS: every slash value is a real date in both readings; the
-    hint says what the weaker 'one field varies, the other is constant' pattern suggests, but a hint is not evidence
-    and is never used to open a gate; an explicit timestamp rule (a human decision) has to settle it."""
+    DAY_FIRST / MONTH_FIRST require hard evidence: a value valid in only one calendar reading, or (when every
+    slash date is valid both ways) complete agreement between one candidate reading and canonical
+    '<Weekday>-WorkingHours' filename metadata with at least one mismatch under the alternative. Generic
+    filenames, partial agreement, or contradictory evidence remain AMBIGUOUS / CONFLICT."""
     slash = [f for f in files if f["slash_order_counts"]["dayfirst_only"] + f["slash_order_counts"]["monthfirst_only"]
              + f["slash_order_counts"]["both"] > 0]
     if not slash:
