@@ -189,6 +189,11 @@ def time_gate_notes(verdict: dict) -> list[str]:
     if verdict.get("clock_status") == "UNDETERMINED":
         notes.append("the schedule neither supports nor contradicts the declared 24-hour clock: "
                      f"{verdict.get('clock', 'no detail')} The declaration stands on its own.")
+    if verdict.get("clock_status") == "12H_SUSPECTED":
+        notes.append(
+            "the Inspector found a clean 12-hour-shift pattern against the approximate attack schedule; "
+            "the declared profile rule and production-loader canary control the conversion, not the schedule itself"
+        )
     weak = {lab: e["verdict"] for lab, e in (verdict.get("clock_evidence_by_label") or {}).items()
             if e["verdict"] in ("WRONG_WEEKDAY", "AMBIGUOUS_WEEKDAY", "PARTIAL", "PARTIAL_SHIFTED", "OFFSET_OR_INACCURATE")}
     if weak:
