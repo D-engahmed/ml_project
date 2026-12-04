@@ -1,7 +1,7 @@
 """Timestamp rule contract and the gate that refuses to trust it until it is proven.
 
-Phase A scope: VALIDATE a rule and PROVE that a loader consumes it. No loader parses with this
-rule yet, so every real gate that needs a rule stays closed. Nothing here converts a real timestamp.
+Scope: VALIDATE a rule and PROVE that a loader consumes it (`nids_core.data.apply_timestamp_rule`, built on
+`timestamp_apply.parse_with_rule`). Nothing here converts a real timestamp: the gate only hands the loader canary strings.
 
 The clock convention is a DECLARED, documented decision (`clock` in the dataset profile), never an inference. Evidence
 from the data (hour values, the published schedule) can only CONTRADICT a declaration, not replace it: the schedule is
@@ -13,8 +13,10 @@ stale or set by mistake. Instead the gate hands the consumer a few strings whose
 unambiguous under the rule, and compares what comes back. A missing method, an exception or a wrong
 answer keeps the gate closed.
 
-The `12h_repair` clock is accepted by the schema but has NO canary yet: its semantics are decided
-only after the inspector verdict on the real files (phase D), so the gate stays closed for it.
+`12h_repair` (a 12-hour clock stored without AM/PM: hours 1..pm_before_hour-1 are afternoon, hour 12 is noon, hour 0 and
+13-23 are rejected) is proven by a canary generated from the rule's own `pm_before_hour`. The data can only contradict
+the declaration: `12H_SUSPECTED` evidence is CONSISTENT with `12h_repair` (and blocks a declared `24h`), while
+`24H_PLAUSIBLE` evidence contradicts `12h_repair`, because repairing hours that are already 24-hour would corrupt them.
 """
 from __future__ import annotations
 
@@ -72,7 +74,25 @@ _CANARIES: dict[tuple[bool, str], tuple[list[str], list[str]]] = {
 }
 
 
+def _canary_12h(rule: TimestampRule) -> tuple[list[str], list[str]]:
+    """Strings whose meaning follows from the rule alone: day 3 of month 7 (so the date order is visible), every boundary
+    hour of the repair, and the hours a 12-hour clock cannot contain (rejected = NaT, never repaired)."""
+    pm = rule.pm_before_hour
+    date = "3/7/2017" if rule.dayfirst else "7/3/2017"
+    values, expected = [], []
+    for hour in sorted({h for h in (1, pm - 1, pm, 11, 12) if 1 <= h <= 12}):
+        values.append(f"{date} {hour}:05")
+        written = hour + 12 if hour < pm else hour               # hours before pm_before_hour are afternoon; 12 is noon
+        expected.append(f"2017-07-03 {written:02d}:05:00")
+    for hour in (0, 13):
+        values.append(f"{date} {hour}:05")
+        expected.append("NaT")
+    return values, expected
+
+
 def canary_for(rule: TimestampRule) -> tuple[list[str], list[str]] | None:
+    if rule.clock == "12h_repair" and rule.dayfirst is not None:
+        return _canary_12h(rule)
     return _CANARIES.get((rule.dayfirst, rule.clock))
 
 
@@ -107,7 +127,7 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
                                   f"establish the convention.{legacy}"])
     if present == {"iso"}:
         if rule.clock != "24h":
-            return GateResult(False, [f"no canary defined for clock={rule.clock!r}: its semantics are not decided yet"], rule)
+            return GateResult(False, [f"ISO timestamps under clock={rule.clock!r} are not defined: the 12-hour repair applies to slash dates"], rule)
         # 24h means 'take the hours as written': the loader's native ISO parse is that identity, so no consumer proof is needed
         return GateResult(True, [], rule)
     if rule.dayfirst is None:
@@ -116,7 +136,7 @@ def evaluate_timestamp_gate(profile: dict, consumer: object | None, date_formats
         return GateResult(False, ["the loader does not implement apply_timestamp_rule, so the rule would be ignored"], rule)
     canary = canary_for(rule)
     if canary is None:
-        return GateResult(False, [f"no canary defined for clock={rule.clock!r}: its semantics are not decided yet"], rule)
+        return GateResult(False, [f"no canary defined for clock={rule.clock!r}"], rule)
     values, expected = canary
     try:
         got = pd.to_datetime(consumer.apply_timestamp_rule(pd.Series(values), rule))
@@ -134,10 +154,11 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     """Everything that must stop a real-data run, from the inspector verdict and the rule gate.
 
     * Invalid timestamps (out-of-range components, impossible dates, trailing text) always block.
-    * The clock convention must be DECLARED: a valid rule with clock '24h' in the profile that the loader demonstrably
+    * The clock convention must be DECLARED: a valid rule ('24h' or '12h_repair') in the profile that the loader demonstrably
       applies. Schedule agreement never establishes it (the schedule is approximate, unverified, has no time zone).
-    * The schedule can only VETO: INVALID, CONFLICT (mixed or contradictory) and 12H_SUSPECTED block even with a
-      declaration. Inconclusive evidence (UNDETERMINED: no afternoon label, wrong weekday, partial, offset, approximate
+    * The schedule can only VETO: INVALID, CONFLICT (mixed or contradictory) and, against a declared 24h clock,
+      12H_SUSPECTED block even with a declaration. Against a declared 12h_repair the reverse holds: 24H_PLAUSIBLE
+      (and any hour token of 13 or more) contradicts it, while 12H_SUSPECTED is the expected evidence. Inconclusive evidence (UNDETERMINED: no afternoon label, wrong weekday, partial, offset, approximate
       window) is not proof against a declared convention and does not block; it is reported by `time_gate_notes`.
     * Slash-date order: AMBIGUOUS blocks unless an explicit, proven rule settles it; CONFLICT and UNKNOWN always block;
       hard evidence that contradicts the rule blocks.
@@ -149,13 +170,24 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
         problems.append(f"{invalid} invalid timestamp(s)")
     clock = verdict.get("clock_status")
     rule = gate.rule if gate.is_open else None
-    if clock in CONTRADICTED_CLOCKS:
+    repairs_12h = rule is not None and rule.clock == "12h_repair"
+    if clock in ("INVALID", "CONFLICT"):
         problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
-    elif clock not in ("24H_PLAUSIBLE", "UNDETERMINED"):
+    elif clock == "12H_SUSPECTED":
+        if not repairs_12h:                                  # consistent with a declared 12-hour repair, a veto against 24h
+            problems.append(f"clock is {clock}: {verdict.get('clock', 'no detail')}")
+    elif clock == "24H_PLAUSIBLE":
+        if repairs_12h:                                      # repairing hours that are already 24-hour would corrupt them
+            problems.append(f"clock is 24H_PLAUSIBLE but the declared rule repairs a 12-hour clock: {verdict.get('clock', 'no detail')}")
+    elif clock != "UNDETERMINED":
         problems.append(f"clock status is {clock!r}: the inspector verdict is missing or unrecognised")
-    if rule is None or rule.clock != "24h":
-        problems.append("clock convention is not established: it needs a declared timestamp rule with clock: 24h; "
-                        "schedule plausibility is not authoritative (approximate, unverified, no time zone)")
+    if rule is None:
+        problems.append("clock convention is not established: it needs a declared timestamp rule (clock: 24h or 12h_repair) "
+                        "that the loader demonstrably applies; schedule plausibility is not authoritative "
+                        "(approximate, unverified, no time zone)")
+    elif repairs_12h and verdict.get("max_hour_token_overall", -1) >= 13:
+        problems.append(f"the rule repairs a 12-hour clock but hour tokens up to {verdict['max_hour_token_overall']} exist: "
+                        "those rows cannot be on a 12-hour clock")
     order = verdict.get("date_order_status")
     if order == "AMBIGUOUS" and (rule is None or rule.dayfirst is None):
         problems.append(f"date order is AMBIGUOUS and no proven explicit rule settles it: {verdict.get('date_order', 'no detail')}")
@@ -167,14 +199,21 @@ def time_gate_problems(verdict: dict, gate: GateResult) -> list[str]:
     return problems
 
 
-def time_gate_notes(verdict: dict) -> list[str]:
+def time_gate_notes(verdict: dict, gate: GateResult | None = None) -> list[str]:
     """Non-blocking caveats a human should read when the gate opens: the schedule could not back the declaration."""
     notes = []
+    rule = gate.rule if gate is not None and gate.is_open else None
     if verdict.get("clock_status") == "UNDETERMINED":
-        notes.append("the schedule neither supports nor contradicts the declared 24-hour clock: "
+        what = "12-hour repair" if rule is not None and rule.clock == "12h_repair" else "24-hour clock"
+        notes.append(f"the schedule neither supports nor contradicts the declared {what}: "
                      f"{verdict.get('clock', 'no detail')} The declaration stands on its own.")
+    if verdict.get("clock_status") == "12H_SUSPECTED" and rule is not None and rule.clock == "12h_repair":
+        notes.append(f"the schedule evidence agrees with the declared 12-hour repair (pm_before_hour={rule.pm_before_hour}), but it "
+                     "cannot confirm that boundary: check the repaired per-file time ranges in ingest_report.json. "
+                     f"{verdict.get('clock', 'no detail')}")
     weak = {lab: e["verdict"] for lab, e in (verdict.get("clock_evidence_by_label") or {}).items()
             if e["verdict"] in ("WRONG_WEEKDAY", "AMBIGUOUS_WEEKDAY", "PARTIAL", "PARTIAL_SHIFTED", "OFFSET_OR_INACCURATE")}
     if weak:
         notes.append(f"inconclusive schedule evidence per label (not a veto): {weak}")
+    notes += verdict.get("row_loss_waived", [])
     return notes
