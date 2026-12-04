@@ -8,10 +8,32 @@ dataset:
   # Afternoon source hours are stored without AM/PM: tokens 1..7 are shifted by +12;
   # tokens 8..12 remain unchanged. The loader applies this explicit rule and proves it
   # with behavioral canaries; the published schedule is not used to infer the rule.
+  # DECLARED timestamp rule for the ORIGINAL release (slash dates such as 6/7/2017 9:15, 12-hour clock stored without AM/PM).
+  # A human decision, not an inference; D-016 records the evidence and its limits. The corrected release (ISO dates,
+  # 24-hour clock) needs `dayfirst` omitted and `clock: 24h` instead: this declaration would reject its ISO values loudly.
+  #   dayfirst: a month-first reading would spread the dates over March-July, but the capture ran only 3-7 July 2017.
+  #   12h_repair: hours 1..pm_before_hour-1 are afternoon (+12), pm_before_hour..12 as written (12 = noon), 0 and 13-23 are
+  #     rejected. pm_before_hour=8 is a DECLARATION: check the repaired per-file ranges in ingest_report.json (the files are
+  #     named "WorkingHours"; an 8 vs 9 boundary changes whether an 8:xx value is morning or evening).
   timestamp:
     dayfirst: true
     clock: 12h_repair
     pm_before_hour: 8
+
+  # Documented capture period; repaired timestamps outside it (+- slack) stop the build instead of being kept.
+  capture_window:
+    start: "2017-07-03 09:00"
+    end: "2017-07-07 17:00"
+    slack_minutes: 120
+    source: https://www.unb.ca/cic/datasets/ids-2017.html (capture started 9 a.m. Monday 3 July 2017, ended 5 p.m. Friday 7 July 2017; no time zone stated)
+
+# Row loss is ZERO unless a documented exception exists. Do not enable one before reading the inspector's split of the blank
+# timestamp rows (entirely empty records vs rows with data) and the labels of the latter. Template, deliberately commented out:
+# ingestion:
+#   allowed_row_loss:
+#     empty_record:
+#       max_rows: <exact count the inspector reported for entirely empty records>
+#       rationale: "<why dropping them loses no information, and who verified it>"
 
 columns:
   required_meta: [src_ip, dst_ip, timestamp, label]

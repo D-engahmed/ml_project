@@ -2,6 +2,7 @@
 
 One definition of "a valid timestamp" for text columns, so the two cannot disagree. Nothing here parses a value into
 a datetime and nothing here chooses day-first or month-first: the slash order is reported as evidence, never decided.
+(Applying a DECLARED rule to produce datetimes is `timestamp_apply.py`; it builds on the fields exposed here.)
 
 Accepted shapes (anchored at both ends, so trailing text such as 'PM' or garbage is unrecognised):
     ISO    YYYY-MM-DD[ T]H:MM[:SS[.fraction]]
@@ -16,7 +17,7 @@ import re
 import numpy as np
 import pandas as pd
 
-_TIME = r"(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+_TIME = r"(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
 SLASH = re.compile(rf"^(\d{{1,2}})/(\d{{1,2}})/(\d{{4}})\s+{_TIME}$")
 ISO = re.compile(rf"^(\d{{4}})-(\d{{2}})-(\d{{2}})[ T]{_TIME}$")
 _DIM = np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31])
@@ -55,6 +56,8 @@ def analyse_timestamps(series: pd.Series) -> pd.DataFrame:
     valid       time_ok and date_ok
     wd_mask     bit set of the weekdays the date can be (Monday = bit 0): one bit for ISO, one or two for slash values
     minute_of_day   hour * 60 + minute (minute resolution; seconds are kept apart)
+    date_a/b/c  the three raw date fields as numbers (ISO: year, month, day; slash: first, second, year)
+    fraction_ns fractional seconds in nanoseconds (0 when absent)
     r_*         reasons: hour, minute, second, calendar, format
     """
     s = series.astype("string").str.strip()
@@ -95,6 +98,9 @@ def analyse_timestamps(series: pd.Series) -> pd.DataFrame:
     out["wd_monthfirst"] = np.where((~iso_arr) & shaped, wd_mf, 0).astype(int)
     out["minute_of_day"] = np.where(time_ok, hour * 60 + minute, np.nan)
     out["tok1"], out["tok2"] = np.where(shaped & ~iso_arr, a, np.nan), np.where(shaped & ~iso_arr, b, np.nan)
+    out["date_a"], out["date_b"], out["date_c"] = (np.where(shaped, v, np.nan) for v in (a, b, c))
+    frac = f[6].astype("string").str.pad(9, side="right", fillchar="0").str.slice(0, 9)
+    out["fraction_ns"] = np.nan_to_num(pd.to_numeric(frac, errors="coerce").to_numpy(dtype="float64"), nan=0.0).astype("int64")
     out["r_hour"] = shaped & ~((hour >= 0) & (hour <= 23))
     out["r_minute"] = shaped & ~((minute >= 0) & (minute <= 59))
     out["r_second"] = shaped & ~((second >= 0) & (second <= 59))

@@ -85,6 +85,9 @@ canonical_header, NORMALIZER = _load_normalizer()
 
 try:   # the ONE timestamp validator, shared with nids_core.audit; the inspector must run from a checkout of the repo
     from nids_core.datasets.records import fully_empty_record_mask
+
+    from nids_core.datasets.ingest_policy import BLANK_TIMESTAMP, EMPTY_RECORD, empty_row_mask, parse_allowed_row_loss
+
     from nids_core.datasets.schedule import ScheduleError, validate_schedule
     from nids_core.datasets.timestamps import analyse_timestamps, weekday_bit
 except ImportError as exc:  # pragma: no cover
@@ -262,7 +265,8 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
             "has_dst_ip": False, "missing_required": list(REQUIRED), "rows": 0, "parse_error": None,
             "count_error": None, "malformed_records": 0, "first_malformed_line": None, "records_not_returned_by_pandas": 0,
             "skipped_records": 0, "record_count_delta": 0, "reconciled": False, "first_timestamp_raw": None,
-            "last_timestamp_raw": None, "blank_timestamps": 0, "invalid_timestamps": 0, "invalid_reasons": {},
+            "last_timestamp_raw": None, "blank_timestamps": 0, "blank_empty_records": 0, "blank_with_data": 0,
+            "blank_with_data_labels": {}, "invalid_timestamps": 0, "invalid_reasons": {},
             "timestamp_shapes": {"iso": 0, "slash": 0, "unrecognised": 0}, "valid_timestamps": 0,
             "slash_order_counts": {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}, "max_hour_token": -1,
             "date_format": "unknown", "first_date_tokens": [], "second_date_tokens": [], "labels": {}, "min_hour_token": -1}
@@ -307,6 +311,8 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
                "invalid_calendar_date": 0, "unrecognised_format": 0}
     order = {"dayfirst_only": 0, "monthfirst_only": 0, "both": 0}
     max_hour, blank_ts, invalid_ts, valid_ts = -1, 0, 0, 0
+    blank_empty, blank_data = 0, 0
+    blank_data_labels: dict[str, int] = defaultdict(int)
     try:
         reader = pd.read_csv(path, encoding=enc, chunksize=CHUNK, low_memory=False, skipinitialspace=True,
                              dtype={0: "string"}, on_bad_lines="error" if strict else "skip")
@@ -330,6 +336,13 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
             blank = an["kind"] == "blank"
             bad = ~an["valid"] & ~blank
             blank_ts += int(blank.sum())
+            if blank.any():                                    # read-only classification: is anything else in the blank rows?
+                empty = empty_row_mask(chunk, blank.to_numpy())
+                blank_empty += int(empty.sum())
+                with_data = blank.to_numpy() & ~empty
+                blank_data += int(with_data.sum())
+                for name, cnt in chunk.loc[with_data, label_col].astype("string").str.strip().value_counts(dropna=False).items():
+                    blank_data_labels[str(name)] += int(cnt)
             invalid_ts += int(bad.sum())
             valid_ts += int(an["valid"].sum())
             for k in shapes:
@@ -384,6 +397,8 @@ def inspect_file(path: Path, strict: bool = True, encoding: str | None = None, s
     # exact equality, nothing else counts: an over-count (parser produced MORE rows than logical records) fails too
     info["reconciled"] = delta == 0 and info["parse_error"] is None and info["count_error"] is None
     info.update({"first_timestamp_raw": first_raw, "last_timestamp_raw": last_raw, "blank_timestamps": blank_ts,
+                 "blank_empty_records": blank_empty, "blank_with_data": blank_data,
+                 "blank_with_data_labels": dict(sorted(blank_data_labels.items(), key=lambda kv: -kv[1])[:20]),
                  "invalid_timestamps": invalid_ts, "invalid_reasons": {k: v for k, v in reasons.items() if v},
                  "valid_timestamps": valid_ts, "timestamp_shapes": shapes, "slash_order_counts": order,
                  "max_hour_token": max_hour,
@@ -559,7 +574,11 @@ def clock_status(files: list[dict], schedule: dict | None) -> tuple[str, str, di
                             "weekday and window (partial, wrong weekday, offset or inaccurate schedule) and show no 12-hour shift"), ev
 
 
-def verdict(files: list[dict], schedule: dict | None = None) -> dict:
+def verdict(files: list[dict], schedule: dict | None = None, allowed_row_loss: dict | None = None) -> dict:
+    """`allowed_row_loss` is the profile's `ingestion.allowed_row_loss` (raw mapping). Default: none, so any blank timestamp
+    is a problem. Only entirely empty records and blank-timestamp rows can be waived, and only as documented there."""
+    policy = parse_allowed_row_loss(allowed_row_loss)
+    waived: list[str] = []
     per_file = {f["file"]: f["release_evidence"]["classification"] for f in files}
     kinds = set(per_file.values())
     if "INCONSISTENT" in kinds:
@@ -607,6 +626,19 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
         if f["blank_timestamps"]:
             problems.append(f"{f['file']}: {f['blank_timestamps']} blank timestamp(s); default allowed row loss is zero")
         if f["valid_timestamps"] == 0 and f["data_rows"] and not f["missing_required"]:
+
+            parts = {EMPTY_RECORD: f["blank_empty_records"], BLANK_TIMESTAMP: f["blank_with_data"]}
+            detail = (f"{f['blank_empty_records']} entirely empty record(s), {f['blank_with_data']} row(s) with data in other fields"
+                      + (f" (labels {f['blank_with_data_labels']})" if f["blank_with_data"] else ""))
+            pct = f"{f['blank_timestamps'] / max(f['rows'], 1):.2%} of {f['rows']:,} rows"
+            refused = [c for c, n in parts.items() if n and not (c in policy and policy[c].permits(n, f["rows"]))]
+            if refused:
+                problems.append(f"{f['file']}: {f['blank_timestamps']} blank timestamp(s) = {pct}: {detail}; "
+                                "default allowed row loss is zero")
+            else:
+                waived.append(f"{f['file']}: {f['blank_timestamps']} blank timestamp(s) = {pct} ({detail}) are rejected under the "
+                              "profile's documented allowance: " + "; ".join(f"{c}: {policy[c].rationale}" for c, n in parts.items() if n))
+        if f["valid_timestamps"] == 0 and f["rows"] and not f["missing_required"]:
             problems.append(f"{f['file']}: no valid timestamp in any row")
     open_questions = []
     if order_status in ("AMBIGUOUS", "CONFLICT", "UNKNOWN"):
@@ -623,6 +655,7 @@ def verdict(files: list[dict], schedule: dict | None = None) -> dict:
                 (f.get("min_hour_token", -1) for f in files if f.get("min_hour_token", -1) >= 0),
                 default=-1,
             ),
+            "row_loss_waived": waived,
             "max_hour_token_overall": max((f.get("max_hour_token", -1) for f in files), default=-1),
             "release_basis": "inferred signature (header style, Attempted Category, date style); not verified against downloaded files or provenance",
             "header_normalizer": NORMALIZER,
@@ -642,6 +675,12 @@ def plausibility(label: str, d: dict, schedule: dict | None) -> str:
     shifted = f" shifted_12h={e['shifted_12h']}" if _hours(entries[0]["start"]) >= AFTERNOON_FROM_HOUR else ""
     return (f"published {e['day']} {e['window']}: in_window={e['in_window']}{shifted} wrong_weekday={e['wrong_weekday']} "
             f"unresolved_weekday={e['unresolved_weekday']} other={e['other']} -> {e['verdict']} (plausibility only, not proof either way)")
+
+
+def profile_allowed_row_loss(dataset_id: str = "cic_ids2017") -> dict | None:
+    """The row-loss allowance the shipped profile documents (None = none). Read-only: the inspector never edits it."""
+    from nids_core.datasets import load_dataset_config
+    return (load_dataset_config(dataset_id).get("ingestion") or {}).get("allowed_row_loss")
 
 
 def main(argv=None) -> int:
@@ -667,7 +706,7 @@ def main(argv=None) -> int:
     for p in paths:
         print(f"... {p.name}", flush=True)
         files.append(inspect_file(p, strict=not a.lenient, encoding=a.encoding, schedule=schedule))
-    v = verdict(files, schedule)
+    v = verdict(files, schedule, profile_allowed_row_loss())
     print("\n=== PER FILE ===")
     for f in files:
         ev = f["release_evidence"]
@@ -680,6 +719,9 @@ def main(argv=None) -> int:
               f"hour_range={f['min_hour_token']}-{f['max_hour_token']}, "
               f"first_ts={f['first_timestamp_raw']!r}, blank_data_rows={f['blank_timestamps']}, "
               f"empty_records={f['empty_records']:,}, invalid={f['invalid_timestamps']} {f['invalid_reasons']}, "
+        print(f"    dates: format={f['date_format']}, valid={f['valid_timestamps']:,}, max_hour={f['max_hour_token']}, "
+              f"first_ts={f['first_timestamp_raw']!r}, blank={f['blank_timestamps']} (empty records {f['blank_empty_records']}, "
+              f"with data {f['blank_with_data']} {f['blank_with_data_labels'] or ''}), invalid={f['invalid_timestamps']} {f['invalid_reasons']}, "
               f"slash_order={f['slash_order_counts']}")
         if f["filename_weekday"]:
             print(f"    filename weekday evidence: {f['filename_weekday']} {f['filename_weekday_evidence']}")

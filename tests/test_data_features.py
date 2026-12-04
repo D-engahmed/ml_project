@@ -125,7 +125,9 @@ def test_build_and_load_roundtrip(tmp_path, raw, cfg):
     assert len(back) == len(df) and "episode" in back.columns
     man = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert man["rows"] == len(df) and "src_ip" not in man["features"]
-    assert main(["build", str(tmp_path / "part*.csv"), "--out", str(tmp_path / "cli")]) == 0
+    # the shipped CIC profile declares the ORIGINAL release's slash dates and 12-hour clock; this synthetic data is ISO/24-hour
+    assert main(["build", str(tmp_path / "part*.csv"), "--out", str(tmp_path / "cli"), "--config", "configs/default.yaml"]) == 0
+    assert (tmp_path / "out" / "ingest_report.json").exists() and man["row_loss"]["rejected_by_category"] == {}
 
 
 def test_cross_file_duplicates_are_flagged(tmp_path, raw, cfg):

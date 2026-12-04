@@ -15,6 +15,7 @@ import pandas as pd
 
 from .datasets import get_dataset_adapter, load_dataset_config, supported_datasets
 from .datasets.records import fully_empty_record_mask
+from .datasets.ingest_policy import BLANK_TIMESTAMP, EMPTY_RECORD, empty_row_mask, policy_from_profile
 from .datasets.timestamps import analyse_timestamps
 from .schema import (
     UNMAPPED,
@@ -96,6 +97,11 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
 
     if "timestamp" in df.columns:
         info.update(_timestamp_gate_info(df["timestamp"]))
+        blank = df["timestamp"].isna() | (df["timestamp"].astype("string").str.strip() == "")
+        if blank.any() and len(raw) == len(df):                    # entirely empty records vs rows that carry data
+            empty = empty_row_mask(raw, blank.to_numpy())
+            info["timestamp_blank_empty"] = int(empty.sum())
+            info["timestamp_blank_with_data"] = int((blank.to_numpy() & ~empty).sum())
 
     feats = feature_columns(df, cfg)
     numeric = numeric_feature_columns(df, cfg)
@@ -145,6 +151,15 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     if missing_any:
         warnings.append(f"GATE FAIL: required columns missing in some files: {missing_any}")
     unparsed = sum(file.get("timestamp_unparsed", 0) for file in files.values())
+    policy = policy_from_profile(cfg)
+    waived = 0
+    for file in files.values():                                   # blank rows the profile documents as acceptable are not a gate failure
+        bl, rows = file.get("timestamp_blank", 0), file.get("rows", 0)
+        parts = {EMPTY_RECORD: file.get("timestamp_blank_empty", 0), BLANK_TIMESTAMP: file.get("timestamp_blank_with_data", 0)}
+        if bl and sum(parts.values()) == bl and all(not n or (c in policy and policy[c].permits(n, rows)) for c, n in parts.items()):
+            waived += bl
+            file["timestamp_blank_waived"] = bl
+    unparsed -= waived
     if unparsed:
         warnings.append(
             f"GATE FAIL: {unparsed:,} timestamp value(s) are blank or not valid timestamps (whole-string contract: real date, "
@@ -194,6 +209,7 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
         "gate_columns_ok": not missing_any,
         "gate_timestamps_ok": unparsed == 0,
         "timestamp_unparsed_total": unparsed,
+        "timestamp_blank_waived_total": waived,
         "total_rows": state["rows"],
         "label_counts": dict(state["labels"].most_common()),
         "attackers_by_family": attackers,

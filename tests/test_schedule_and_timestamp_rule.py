@@ -192,6 +192,46 @@ def test_12h_repair_canary_proves_afternoon_shift_and_morning_identity():
     r = gate(Honest(), timestamp=rule)
     assert r.is_open and r.rule.clock == "12h_repair"
     assert not gate(IgnoresRule(), timestamp=rule).is_open
+RULE_12H = {"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}
+
+
+class Repairs12h:
+    """A consumer that really applies the rule (the production one)."""
+    def apply_timestamp_rule(self, values, rule):
+        from nids_core.data import apply_timestamp_rule
+        return apply_timestamp_rule(values, rule)
+
+
+class IgnoresRepair:
+    """Takes the hours as written: right for 24h, wrong for a 12-hour clock."""
+    def apply_timestamp_rule(self, values, rule):
+        return pd.to_datetime(values, dayfirst=rule.dayfirst, format="mixed")
+
+
+def test_12h_repair_gate_opens_only_for_a_consumer_that_repairs():
+    assert gate(Repairs12h(), timestamp=RULE_12H).is_open
+    assert gate(Repairs12h(), timestamp={**RULE_12H, "dayfirst": False}).is_open
+    assert gate(Repairs12h(), timestamp={**RULE_12H, "pm_before_hour": 9}).is_open
+    r = gate(IgnoresRepair(), timestamp=RULE_12H)
+    assert not r.is_open and "!= expected" in r.reasons[0]
+    assert not gate(Honest(), timestamp=RULE_12H).is_open          # Honest() proves 24h only
+
+
+def test_12h_canary_follows_the_rules_own_boundary():
+    from nids_core.datasets.timestamp_rule import canary_for
+    values, expected = canary_for(TimestampRule(True, "12h_repair", 9))
+    got = dict(zip(values, expected))
+    assert got["3/7/2017 8:05"] == "2017-07-03 20:05:00" and got["3/7/2017 9:05"] == "2017-07-03 09:05:00"
+    assert got["3/7/2017 12:05"] == "2017-07-03 12:05:00" and got["3/7/2017 0:05"] == "NaT" and got["3/7/2017 13:05"] == "NaT"
+
+
+def test_a_repair_that_rewrites_impossible_hours_is_caught():
+    class Wraps:                                                   # maps hour 13 and 0 into the 12-hour range instead of rejecting
+        def apply_timestamp_rule(self, values, rule):
+            from nids_core.data import apply_timestamp_rule
+            fixed = values.str.replace(" 13:", " 1:", regex=False).str.replace(" 0:", " 12:", regex=False)
+            return apply_timestamp_rule(fixed, rule)
+    assert not gate(Wraps(), timestamp=RULE_12H).is_open
 
 
 def test_iso_files_also_need_a_declared_clock_convention():
@@ -218,13 +258,18 @@ def test_slash_dates_need_dayfirst_in_the_rule():
     assert not r.is_open and "dayfirst" in r.reasons[0]
 
 
-def test_real_loader_consumes_the_declared_cic_timestamp_rule():
+def test_real_loader_consumes_the_shipped_profiles_rule():
     import nids_core.data as data
     cfg = load_dataset_config("cic_ids2017")
     assert cfg["dataset"]["timestamp"] == {"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}
     r = evaluate_timestamp_gate(cfg, data, ["slash"])
     assert r.is_open and r.rule.clock == "12h_repair"
     assert not evaluate_timestamp_gate(cfg, data, ["iso"]).is_open
+
+    assert r.is_open and r.rule == TimestampRule(dayfirst=True, clock="12h_repair", pm_before_hour=8)
+    assert not evaluate_timestamp_gate(cfg, data, ["iso"]).is_open           # the declaration is for the ORIGINAL (slash, 12-hour) release
+    legacy = {"dataset": {"timestamp_format": "native"}}
+    assert not evaluate_timestamp_gate(legacy, data, ["slash"]).is_open       # the dead legacy key opens nothing
 
 
 # ---- clock is judged on its own, also for ISO dates ----------------------------------------------------
@@ -235,6 +280,7 @@ def _verdict(clock="24H_PLAUSIBLE", order="NOT_APPLICABLE", problems=()):
 
 OPEN = GateResult(True, [])                                              # open but with no declared rule attached
 DECLARED = GateResult(True, [], TimestampRule(dayfirst=None, clock="24h"))     # a declared, valid 24h rule
+DECLARED_12H = GateResult(True, [], TimestampRule(dayfirst=None, clock="12h_repair", pm_before_hour=8))
 
 
 @pytest.mark.parametrize("clock", ["12H_SUSPECTED", "CONFLICT"])
@@ -278,6 +324,10 @@ def test_inconclusive_evidence_never_establishes_the_convention_either():
     repair = GateResult(True, [], TimestampRule(dayfirst=None, clock="12h_repair", pm_before_hour=8))
     assert any("requires 12H_SUSPECTED" in p for p in time_gate_problems(_verdict("UNDETERMINED"), repair))
 
+    for st in ("UNDETERMINED", "24H_PLAUSIBLE", "12H_SUSPECTED"):
+        assert not any("clock convention" in p for p in time_gate_problems(_verdict(st), DECLARED_12H))
+ 
+
 
 def test_declared_rule_still_needs_the_loader_canary_where_a_loader_must_apply_it():
     """Slash dates: the rule has to be APPLIED by the loader (canary), however inconclusive the schedule evidence is.
@@ -308,6 +358,23 @@ def test_12h_suspected_is_accepted_only_with_canary_proven_repair_and_1_to_12_ho
     assert time_gate_problems(verdict, gate_result) == []
     verdict["max_hour_token_overall"] = 13
     assert any("maximum hour is 13" in p for p in time_gate_problems(verdict, gate_result))
+def test_12h_repair_is_consistent_with_12h_suspected_and_contradicted_by_24h_plausible():
+    assert time_gate_problems(_verdict("12H_SUSPECTED"), DECLARED)                             # still a veto against a declared 24h
+    assert time_gate_problems(_verdict("12H_SUSPECTED"), DECLARED_12H) == []                   # the expected evidence for 12h_repair
+    p = time_gate_problems(_verdict("24H_PLAUSIBLE"), DECLARED_12H)
+    assert len(p) == 1 and "repairs a 12-hour clock" in p[0]                                    # repairing 24h hours would corrupt them
+    assert time_gate_problems(_verdict("UNDETERMINED"), DECLARED_12H) == []                    # inconclusive: a note, not a block
+    for hard in ("INVALID", "CONFLICT"):
+        assert time_gate_problems(_verdict(hard), DECLARED_12H)                                # real contradictions still block
+    assert time_gate_problems({**_verdict("12H_SUSPECTED"), "max_hour_token_overall": 15}, DECLARED_12H)   # hour 15 is not a 12-hour value
+    assert time_gate_problems({**_verdict("12H_SUSPECTED"), "max_hour_token_overall": 12}, DECLARED_12H) == []
+
+
+def test_notes_say_what_the_12h_agreement_cannot_confirm():
+    notes = time_gate_notes(_verdict("12H_SUSPECTED"), DECLARED_12H)
+    assert any("cannot confirm that boundary" in n and "pm_before_hour=8" in n for n in notes)
+    assert time_gate_notes(_verdict("12H_SUSPECTED")) == []
+    assert time_gate_notes({**_verdict("24H_PLAUSIBLE"), "row_loss_waived": ["file: 5 blank"]}) == ["file: 5 blank"]
 
 
 def _v(order, **kw):
