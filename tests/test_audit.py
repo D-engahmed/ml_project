@@ -69,6 +69,27 @@ def test_clean_timestamps_keep_the_gate_open(tmp_path, raw_flows, cfg):
     assert rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 0
 
 
+def test_audit_separates_structurally_empty_records_from_flows(tmp_path, raw_flows, cfg):
+    raw = raw_flows.iloc[:1].copy()
+    empty = pd.DataFrame([{column: None for column in raw.columns}])
+    path = _write(tmp_path, pd.concat([raw, empty], ignore_index=True), "empty.csv", "corrected")
+    rep = audit_files([path], cfg)
+    file_report = rep["files"]["empty.csv"]
+    assert file_report["rows"] == 2 and file_report["data_rows"] == 1
+    assert file_report["empty_records_excluded"] == 1
+    assert rep["structural_empty_records_excluded"] == 1
+    assert rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 0
+
+
+def test_audit_still_blocks_a_nonempty_row_with_a_blank_timestamp(tmp_path, raw_flows, cfg):
+    raw = raw_flows.iloc[:1].copy()
+    raw["Timestamp"] = None
+    path = _write(tmp_path, raw, "blank_timestamp.csv", "corrected")
+    rep = audit_files([path], cfg)
+    assert not rep["gate_timestamps_ok"] and rep["timestamp_unparsed_total"] == 1
+    assert rep["files"]["blank_timestamp.csv"]["empty_records_excluded"] == 0
+
+
 def test_date_only_value_is_rejected_even_though_pandas_parses_it(tmp_path, raw_flows, cfg):
     """pandas.to_datetime accepts '2017-07-07'; the shared whole-string contract (a time component is required) does not."""
     import pandas as pd

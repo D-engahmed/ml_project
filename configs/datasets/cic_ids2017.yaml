@@ -3,6 +3,11 @@ dataset:
   id: cic_ids2017
   adapter: cic_ids2017
   description: CICFlowMeter-derived network flow records.
+  # Original CIC-IDS2017 export: canonical WorkingHours filenames provide weekday metadata
+  # to resolve otherwise ambiguous d/m/Y dates. The Inspector verifies that evidence.
+  # Afternoon source hours are stored without AM/PM: tokens 1..7 are shifted by +12;
+  # tokens 8..12 remain unchanged. The loader applies this explicit rule and proves it
+  # with behavioral canaries; the published schedule is not used to infer the rule.
   # DECLARED timestamp rule for the ORIGINAL release (slash dates such as 6/7/2017 9:15, 12-hour clock stored without AM/PM).
   # A human decision, not an inference; D-016 records the evidence and its limits. The corrected release (ISO dates,
   # 24-hour clock) needs `dayfirst` omitted and `clock: 24h` instead: this declaration would reject its ISO values loudly.
@@ -14,6 +19,7 @@ dataset:
     dayfirst: true
     clock: 12h_repair
     pm_before_hour: 8
+
   # Documented capture period; repaired timestamps outside it (+- slack) stop the build instead of being kept.
   capture_window:
     start: "2017-07-03 09:00"

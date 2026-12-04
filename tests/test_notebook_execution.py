@@ -24,6 +24,26 @@ def test_notebook_01_runs_in_demo_mode_and_produces_figures(monkeypatch):
     assert os.environ.get("SENTINELX_MODE") == "demo"
 
 
+def test_real_mode_gate_passes_on_original_cic_with_proven_12h_rule(tmp_path, monkeypatch):
+    """Canonical filename weekday plus the production loader canary prove the original CIC rule."""
+    head = "Flow ID, Source IP, Source Port, Destination IP, Destination Port, Timestamp, Flow Duration, Label"
+    thursday_rows = [
+        head,
+        "a,10.0.0.1,5,10.0.0.2,80,6/7/2017 9:15,10,Web Attack – Brute Force",
+    ]
+    friday_rows = [
+        head,
+        "b,10.0.0.1,5,10.0.0.2,80,7/7/2017 3:56,10,DDoS",
+        "c,10.0.0.9,5,10.0.0.2,80,7/7/2017 4:10,10,BENIGN",
+    ]
+    (tmp_path / "Thursday-WorkingHours.csv").write_bytes(("\n".join(thursday_rows) + "\n").encode("cp1252"))
+    (tmp_path / "Friday-WorkingHours.csv").write_text("\n".join(friday_rows) + "\n", encoding="utf-8")
+    nbclient, nb, client = _run_through_gate(
+        tmp_path, monkeypatch, rule={"dayfirst": True, "clock": "12h_repair", "pm_before_hour": 8}
+    )
+    client.execute()
+    output = "".join(str(o.get("text", "")) for cell in nb.cells for o in cell.outputs)
+    assert "Gate passed." in output
 ORIGINAL_ROWS = ["a,10.0.0.1,5,10.0.0.2,80,6/7/2017 9:15,10,Web Attack – Brute Force",
                  "b,10.0.0.1,5,10.0.0.2,80,7/7/2017 3:56,10,DDoS", "c,10.0.0.9,5,10.0.0.2,80,7/7/2017 4:10,10,BENIGN"]
 ORIGINAL_HEAD = "Flow ID, Source IP, Source Port, Destination IP, Destination Port, Timestamp, Flow Duration, Label"
@@ -110,9 +130,10 @@ SHIPPED = "shipped"
 
 def _run_through_gate(tmp_path, monkeypatch, rule=None):
     """Execute notebook 01 up to and including the time gate cell only.
-    `rule` simulates the team's DECLARED timestamp rule (dataset.timestamp in the profile): None removes the shipped
-    declaration (the question these tests ask is "what if nothing is declared"), a mapping replaces it, and
-    SHIPPED leaves the profile exactly as the repository ships it."""
+    `rule` simulates the team's DECLARED timestamp rule (dataset.timestamp in the profile): it is injected into the
+    in-memory notebook just before the gate. With no rule, the helper removes the profile rule to test the negative path."""
+
+ 
     nbclient = pytest.importorskip("nbclient")
     monkeypatch.setenv("SENTINELX_MODE", "real")
     monkeypatch.setenv("SENTINELX_RAW_DIR", str(tmp_path))
@@ -120,6 +141,9 @@ def _run_through_gate(tmp_path, monkeypatch, rule=None):
     last = max(i for i, c in enumerate(nb.cells) if c.cell_type == "code" and "TIME / FORMAT GATE FAILED" in c.source)
     nb.cells = nb.cells[: last + 1]
     if rule is None:
+        nb.cells.insert(last, nbformat.v4.new_code_cell('CFG.setdefault("dataset", {}).pop("timestamp", None)'))
+    else:
+
         nb.cells.insert(last, nbformat.v4.new_code_cell('CFG["dataset"].pop("timestamp", None)'))
     elif rule != SHIPPED:
         nb.cells.insert(last, nbformat.v4.new_code_cell(f'CFG.setdefault("dataset", {{}})["timestamp"] = {rule!r}'))
