@@ -236,7 +236,7 @@ def clean_frame(raw: pd.DataFrame, cfg: dict, adapter=None) -> pd.DataFrame:
     return df
 
 
-def read_csvs(paths: list[str], cfg: dict, nrows: int | None = None, adapter=None, ingest: dict | None = None) -> pd.DataFrame:
+def read_csvs(paths: list[str], cfg: dict, nrows: int | None = None, adapter=None, ingest: dict | None = None, encodings: dict[str, str] | None = None) -> pd.DataFrame:
     """Read CSV files one at a time, normalize them, then concatenate.
 
     Row loss is accounted per file and enforced on the total (`enforce_row_loss`). Pass a dict as `ingest` to receive

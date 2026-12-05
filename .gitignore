@@ -17,3 +17,7 @@ __pycache__/
 
 # secrets
 .env
+
+# Local datasets and generated artifacts
+data/raw/
+data/processed/

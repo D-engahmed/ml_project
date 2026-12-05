@@ -120,7 +120,7 @@ def audit_frame(raw: pd.DataFrame, cfg: dict, state: dict, adapter=None) -> dict
     return info
 
 
-def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=None) -> dict:
+def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=None, encodings: dict[str, str] | None = None) -> dict:
     state = {
         "labels": Counter(),
         "attempted": 0,
@@ -132,7 +132,19 @@ def audit_files(paths: list[str], cfg: dict, nrows: int | None = None, adapter=N
     }
     files = {}
     for path in paths:
-        raw = pd.read_csv(path, nrows=nrows, low_memory=False, skipinitialspace=True)
+        encoding = (encodings or {}).get(Path(path).name)
+        try:
+            raw = pd.read_csv(
+                path, nrows=nrows, low_memory=False,
+                skipinitialspace=True, encoding=encoding or "utf-8"
+            )
+        except UnicodeDecodeError:
+            if encoding:
+                raise
+            raw = pd.read_csv(
+                path, nrows=nrows, low_memory=False,
+                skipinitialspace=True, encoding="cp1252"
+            )
         files[Path(path).name] = audit_frame(raw, cfg, state, adapter=adapter)
 
     benign = cfg["labels"]["benign_label"]
